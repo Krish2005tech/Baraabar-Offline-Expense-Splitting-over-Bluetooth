@@ -24,7 +24,7 @@ import java.util.PriorityQueue
  * are no "client" or "server" roles at this level.
  *
  * ```
- * both:   Hello{version, device, groups}  →  shared groups = intersection, in sorted order
+ * both:   Hello{version, device, groups}  →  shared groups (see [sharedGroups]), in sorted order
  * per shared group, both directions at once:
  *         Summary{author → highest seq}
  *         Events{batch} ─────────────→  ingest (validate and store atomically)
@@ -84,7 +84,7 @@ class SyncSession(
 
         val outcome: SyncOutcome = try {
             val myGroups = store.transaction { groupIds() }.sorted()
-            send(link, counters, SyncMessage.Hello(SyncMessage.PROTOCOL_VERSION, local, myGroups))
+            send(link, counters, SyncMessage.Hello(SyncMessage.PROTOCOL_VERSION, local, myGroups, config.offerAllGroups))
             val hello = receive(link, counters) as? SyncMessage.Hello
                 ?: throw ProtocolException("Expected Hello")
             peer = hello.device
@@ -98,7 +98,7 @@ class SyncSession(
                     SyncOutcome.Failed(FailureReason.SELF_CONNECTION, "connected to ourselves")
                 }
                 else -> {
-                    val shared = myGroups.toSet().intersect(hello.groups.toSet()).sorted()
+                    val shared = sharedGroups(myGroups, config.offerAllGroups, hello.groups, hello.offersAllGroups)
                     for (groupId in shared) {
                         val p = GroupProgress(groupId).also { progress += it }
                         syncGroup(link, counters, hello.device, p)
@@ -132,6 +132,18 @@ class SyncSession(
             bytesReceived = counters.bytesReceived,
             durationMs = wallClock() - started,
         )
+    }
+
+    /**
+     * The groups both sides sync, in order. Normally the intersection; a side
+     * offering all its groups (A28) adds all of them. The rule is symmetric, so
+     * both phones compute the same list without further messages.
+     */
+    internal fun sharedGroups(mine: List<GroupId>, iOffer: Boolean, theirs: List<GroupId>, theyOffer: Boolean): List<GroupId> {
+        val result = mine.toSet().intersect(theirs.toSet()).toMutableSet()
+        if (iOffer) result += mine
+        if (theyOffer) result += theirs
+        return result.sorted()
     }
 
     private suspend fun syncGroup(link: Link, counters: Counters, peer: DeviceId, p: GroupProgress) {

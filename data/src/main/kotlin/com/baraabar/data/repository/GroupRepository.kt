@@ -47,6 +47,8 @@ data class GroupSummary(
     /** That member's net balance; positive means the group owes them. */
     val myBalanceMinor: Long?,
     val activeExpenseCount: Int,
+    /** Events in this group's log, from every device. */
+    val eventCount: Int,
     val latestActivity: Hlc,
 )
 
@@ -113,6 +115,7 @@ class GroupRepository(
                     myMemberId = me,
                     myBalanceMinor = me?.let { state.netBalances[it] },
                     activeExpenseCount = state.activeExpenses.size,
+                    eventCount = state.eventCount,
                     latestActivity = state.latestHlc,
                 )
             }.sortedWith(compareByDescending<GroupSummary> { it.latestActivity }.thenBy { it.groupId })
@@ -162,6 +165,19 @@ class GroupRepository(
             if (state != null) reject(CommandError.GroupAlreadyExists)
             else write(EventPayload.GroupCreated(groupName, currency, me, displayName), groupId)
         }
+    }
+
+    /**
+     * Records which member is the person using this phone, for a group that
+     * arrived by sync. Local only; nothing is written to the group's log.
+     * Phase 4's QR join sets it automatically.
+     */
+    suspend fun setMyMember(groupId: GroupId, memberId: MemberId): CommandResult<Unit> {
+        val state = GroupProjector.project(decode(db.events().forGroup(groupId.hex)).events)
+            ?: return CommandResult.Rejected(CommandError.GroupNotFound)
+        if (state.members.none { it.id == memberId }) return CommandResult.Rejected(CommandError.MemberNotFound)
+        db.local().upsertMembership(LocalMembershipEntity(groupId.hex, memberId.hex))
+        return CommandResult.Ok(Unit)
     }
 
     suspend fun renameGroup(groupId: GroupId, newName: String): CommandResult<Unit> {

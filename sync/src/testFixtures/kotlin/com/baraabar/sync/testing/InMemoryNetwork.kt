@@ -1,5 +1,6 @@
 package com.baraabar.sync.testing
 
+import com.baraabar.sync.advert.Advert
 import com.baraabar.sync.transport.Link
 import com.baraabar.sync.transport.LinkClosedException
 import com.baraabar.sync.transport.PeerHandle
@@ -10,8 +11,9 @@ import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.receiveAsFlow
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,14 +38,19 @@ data class LinkFaults(
  * A fault-triggered drop discards anything in flight, as a radio disconnect
  * would. A graceful [Link.close] lets the peer drain what was already sent.
  */
-class InMemoryLinkPair(faults: LinkFaults = LinkFaults.NONE) {
+class InMemoryLinkPair(
+    faults: LinkFaults = LinkFaults.NONE,
+    /** What each end reports as [Link.remoteHandleId]. */
+    aRemote: String? = null,
+    bRemote: String? = null,
+) {
     private val sent = AtomicInteger(0)
     private val broken = AtomicBoolean(false)
     private val aInbox = Channel<ByteArray>(Channel.UNLIMITED)
     private val bInbox = Channel<ByteArray>(Channel.UNLIMITED)
 
-    val a: Link = End(inbox = aInbox, outbox = bInbox, faults = faults)
-    val b: Link = End(inbox = bInbox, outbox = aInbox, faults = faults)
+    val a: Link = End(inbox = aInbox, outbox = bInbox, faults = faults, remoteHandleId = aRemote)
+    val b: Link = End(inbox = bInbox, outbox = aInbox, faults = faults, remoteHandleId = bRemote)
 
     /** True once a fault broke the link. */
     val wasDropped: Boolean get() = broken.get()
@@ -58,8 +65,10 @@ class InMemoryLinkPair(faults: LinkFaults = LinkFaults.NONE) {
         private val inbox: Channel<ByteArray>,
         private val outbox: Channel<ByteArray>,
         private val faults: LinkFaults,
+        override val remoteHandleId: String?,
     ) : Link {
         override val maxMessageBytes: Int = faults.maxMessageBytes
+        override val description: String = "in-memory"
 
         override suspend fun send(message: ByteArray) {
             if (broken.get()) throw LinkClosedException("link dropped")
@@ -98,10 +107,18 @@ class InMemoryLinkPair(faults: LinkFaults = LinkFaults.NONE) {
 
 /**
  * A fake radio neighbourhood. Phones are "in range" when the test says so,
- * and [faults] decides what goes wrong on each new link.
+ * and [faults] decides what goes wrong on each new link. As with BLE, a phone
+ * is visible to others only while it advertises, and only with its current advert.
  */
 class InMemoryNetwork {
     private val inRange = MutableStateFlow<Set<Set<String>>>(emptySet())
+    private val adverts = MutableStateFlow<Map<String, Advert>>(emptyMap())
+
+    /** How many links have been opened, per (from, to). */
+    private val connectCounts = HashMap<Pair<String, String>, Int>()
+
+    @Synchronized
+    fun connections(from: String, to: String): Int = connectCounts[from to to] ?: 0
     private val transports = HashMap<String, InMemoryTransport>()
 
     /** Decides the faults for a link from `from` to `to`. */
@@ -116,14 +133,20 @@ class InMemoryNetwork {
         inRange.value = if (value) inRange.value + setOf(pair) else inRange.value - setOf(pair)
     }
 
-    internal fun nearbyOf(name: String): Flow<Set<PeerHandle>> = inRange.map { pairs ->
-        pairs.filter { name in it }.map { pair -> PeerHandle(pair.first { it != name }) }.toSet()
+    internal fun setAdvert(name: String, advert: Advert?) =
+        adverts.update { if (advert == null) it - name else it + (name to advert) }
+
+    internal fun nearbyOf(name: String): Flow<Set<PeerHandle>> = combine(inRange, adverts) { pairs, ads ->
+        pairs.filter { name in it }
+            .mapNotNull { pair -> pair.first { it != name }.let { other -> ads[other]?.let { PeerHandle(other, it) } } }
+            .toSet()
     }.distinctUntilChanged()
 
     internal suspend fun connect(from: String, to: String): Link {
         if (setOf(from, to) !in inRange.value) throw LinkClosedException("$to is out of range")
         val target = synchronized(this) { transports[to] } ?: throw LinkClosedException("$to has no transport")
-        val pair = InMemoryLinkPair(faults(from, to))
+        synchronized(this) { connectCounts.merge(from to to, 1, Int::plus) }
+        val pair = InMemoryLinkPair(faults(from, to), aRemote = to, bRemote = from)
         target.accept(pair.b)
         return pair.a
     }
@@ -139,6 +162,8 @@ class InMemoryTransport internal constructor(
     override val incoming: Flow<Link> = incomingLinks.receiveAsFlow()
 
     override suspend fun connect(peer: PeerHandle): Link = network.connect(name, peer.id)
+
+    override suspend fun advertise(advert: Advert?) = network.setAdvert(name, advert)
 
     internal suspend fun accept(link: Link) = incomingLinks.send(link)
 }

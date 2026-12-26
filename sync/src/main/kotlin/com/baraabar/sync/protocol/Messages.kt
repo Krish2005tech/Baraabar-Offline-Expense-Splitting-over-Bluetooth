@@ -14,11 +14,17 @@ import com.baraabar.sync.store.Head
  */
 sealed interface SyncMessage {
 
-    /** First message from each side. */
+    /**
+     * First message from each side.
+     *
+     * @property offersAllGroups debug joining only (assumption A28): this side
+     *   will sync all its groups with the peer, not just the shared ones.
+     */
     data class Hello(
         val protocolVersion: Int,
         val device: DeviceId,
         val groups: List<GroupId>,
+        val offersAllGroups: Boolean = false,
     ) : SyncMessage
 
     /**

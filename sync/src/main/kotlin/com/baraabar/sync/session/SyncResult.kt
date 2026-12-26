@@ -14,6 +14,12 @@ data class SyncConfig(
     val byeTimeoutMs: Long = 2_000,
     /** Peer timestamps further ahead than this raise a clock warning (assumption A6). */
     val clockSkewWarningMs: Long = com.baraabar.domain.policy.Policy.clockSkewWarningMs,
+    /**
+     * Debug joining (assumption A28): sync every group this phone holds with
+     * any peer, so a new phone can receive a group before QR join exists
+     * (Phase 4). Only the debug screen can turn it on.
+     */
+    val offerAllGroups: Boolean = false,
 )
 
 enum class FailureReason {

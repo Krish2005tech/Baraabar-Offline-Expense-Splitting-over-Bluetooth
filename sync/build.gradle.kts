@@ -52,5 +52,6 @@ tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileKotlin") {
 
 tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {
     compilerOptions.optIn.add("io.kotest.common.ExperimentalKotest")
+    compilerOptions.optIn.add("kotlinx.coroutines.ExperimentalCoroutinesApi")
     compilerOptions.optIn.add("kotlinx.serialization.ExperimentalSerializationApi")
 }

@@ -33,7 +33,7 @@ object MessageCodec {
     fun encode(message: SyncMessage): ByteArray {
         val (type, body) = when (message) {
             is SyncMessage.Hello -> T_HELLO to proto.encodeToByteArray(
-                WireHello(message.protocolVersion, message.device.toBytes(), message.groups.map { it.toBytes() }),
+                WireHello(message.protocolVersion, message.device.toBytes(), message.groups.map { it.toBytes() }, message.offersAllGroups),
             )
             is SyncMessage.Summary -> T_SUMMARY to proto.encodeToByteArray(
                 WireHeads(message.groupId.toBytes(), 0, summaryHeads(message.heads)),
@@ -56,7 +56,7 @@ object MessageCodec {
         val body = envelope.body
         when (envelope.type) {
             T_HELLO -> proto.decodeFromByteArray<WireHello>(body).let { w ->
-                SyncMessage.Hello(w.protocolVersion, device(w.device), w.groups.map(::group))
+                SyncMessage.Hello(w.protocolVersion, device(w.device), w.groups.map(::group), w.offersAllGroups)
             }
             T_SUMMARY -> proto.decodeFromByteArray<WireHeads>(body).let { w ->
                 SyncMessage.Summary(group(w.groupId), summaryHeads(w.heads))
@@ -127,6 +127,7 @@ internal class WireHello(
     @ProtoNumber(1) val protocolVersion: Int,
     @ProtoNumber(2) val device: ByteArray,
     @ProtoNumber(3) val groups: List<ByteArray> = emptyList(),
+    @ProtoNumber(4) val offersAllGroups: Boolean = false,
 )
 
 @Serializable

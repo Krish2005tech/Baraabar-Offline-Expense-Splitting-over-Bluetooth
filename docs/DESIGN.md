@@ -49,7 +49,8 @@ Your laptop already has JDK 20 and the Android SDK, so I can also run the JVM un
 ```
 
 - **:domain, :sync and :crypto are plain Kotlin/JVM modules.** Splits, merge rules, the sync protocol and multi-phone simulations run as fast JVM tests, with no emulator.
-- **`Transport` interface** (in :sync): `discovered: Flow<Peer>`, `connect(peer): Link`, `incomingLinks: Flow<Link>`. A `Link` carries raw frames and reports its MTU. `InMemoryTransport` can inject latency, dropped links after N frames, and frame loss. `BleTransport` is the real implementation.
+- **`Transport` interface** (in :sync): `nearby: Flow<Set<PeerHandle>>` (each with its current advert), `incoming: Flow<Link>`, `connect(peer): Link` and `advertise(advert)`. A `Link` carries whole messages; `FramedLink` (also in :sync) turns a BLE frame channel into one. `InMemoryNetwork` can inject latency and dropped links. `BleTransport` in :ble is the real implementation.
+- **`SyncCoordinator`** (in :sync) is the background engine: it advertises, decides whom to connect to and when, runs sessions, and backs off. It sees only `Transport`, so it's tested over the in-memory network in virtual time.
 - **Event store interface** (in :sync), with a Room implementation in :data and an in-memory one in tests. One shared contract test suite runs against both (Room through Robolectric).
 - **State is a pure function of the event set.** `project(events) → GroupState` sorts by a total order and folds. Balances are never stored as the source of truth. At 5,000 events the full recompute takes milliseconds, so we always recompute instead of maintaining incremental state, which is a whole class of bugs we never have to write.
 
@@ -143,14 +144,14 @@ The total order is `(hlc.wallMs, hlc.counter, author, seq)`. Duplicates are remo
 
 ### Discovery
 
-- The phone advertises a 128-bit service UUID plus 9 bytes of service data: `ver(1) ‖ nonce(4) ‖ tag(4)`, where `tag = HMAC-SHA256(advKey(groupSecret, epoch), nonce)[0..4]`.
+- The phone broadcasts one legacy advert with nothing in it but flags and **service data** under the 128-bit service UUID: `flags(1) ‖ nonce(4) ‖ tag(4)`, where `tag = HMAC-SHA256(advKey(groupSecret, epoch), nonce)[0..4]`. That's 30 of the 31 bytes, so there's no scan response and no separate UUID list, and discovery doesn't rely on the phone merging a scan response. Scanners filter on the service-data UUID. The low 4 bits of `flags` are the advert version; bit 7 marks debug group offering (A28). Until Phase 4, `advKey` is a stand-in derived from the group ID (A28).
 - The nonce is random and rotates every 5 minutes. **This needs no clock**, and the advert contains no name, group or device ID.
 - A scanner checks the tag against every group and epoch it knows. A false match costs only a failed handshake.
 - A phone in several groups cycles which group it advertises, every 15 seconds.
 
 ### Who connects
 
-When both phones see each other, the one whose own advert bytes are smaller acts as central. If the expected central hasn't connected within 3 s plus jitter, the other phone connects anyway; this covers one-way discovery and phones that can't advertise. If two links still form between the same pair, after the handshake both sides keep the link whose central has the lower deviceId and close the other.
+When both phones see each other, the one whose own advert bytes are smaller acts as central. If the expected central hasn't connected within 3 s plus up to 1 s of jitter, the other phone connects anyway; this covers one-way discovery and phones that can't advertise. A phone that receives a link knows which nearby peer it came from (the BLE address), so it doesn't connect back. If two links still form between the same pair, both sessions are harmless, because sync is idempotent; from Phase 4, after the handshake both sides keep the link whose central has the lower deviceId and close the other. After a successful sync, the engine leaves that peer alone for 60 s; **Sync now** skips the wait for one immediate sync with every relevant peer (A29).
 
 ### GATT
 
@@ -160,8 +161,8 @@ When both phones see each other, the one whose own advert bytes are smaller acts
 
 ### Framing
 
-- Each frame is `flags(1) ‖ msgNo(2) ‖ idx(2) ‖ count(2) ‖ data`, sized to MTU − 3.
-- The reassembler checks the count, index order and a maximum message size of 64 KB.
+- Each frame is `kind(1) ‖ msgNo(2) ‖ idx(2) ‖ data`, sized to MTU − 3. The first frame of a message also carries `length(4) ‖ crc32(4)`.
+- The reassembler checks consecutive indexes and message numbers, the declared length (at most 64 KB, checked before buffering) and the CRC. Any violation closes the link; the session fails cleanly and the next one resumes. CRC-32 catches accidental corruption; deliberate tampering is the AEAD's job.
 - After the handshake, every message is AES-256-GCM. A failed tag aborts the session.
 
 ### Handshake
@@ -285,6 +286,9 @@ You approved these on 2026-12-26 as defaults. Each one says **where it lives in 
 | A25 | **Sync status is per peer *device* until Phase 4** links devices to members. "Not yet shared" counts this phone's own events that no peer held at its last completed sync, so it can only overestimate, never underestimate. | — | `GroupRepository.observeSyncStatus` |
 | A26 | **Phase 2 sessions are plaintext with self-declared device IDs,** and `Hello` lists group IDs in the clear. This is acceptable only because Phase 2 is simulation-only. Phase 4 puts the authenticated, encrypted handshake (§6) underneath and replaces the group list with keyed tokens. | Must not ship as is | `SyncMessage.Hello` |
 | A27 | **Batches:** up to 64 events or about 6 KB per message, one unacknowledged batch per direction, and a 10 s receive timeout | Larger batches are faster over BLE but lose more on a drop. They're tuned in Phase 6 with real measurements. | `SyncConfig` |
+| A28 | **Debug joining and advert keys before Phase 4.** "Offer all my groups" (debug screen only) makes `Hello` carry a flag, and the two phones then sync every group the offering side holds. Shared groups are `(mine ∩ theirs) ∪ (mine if I offer) ∪ (theirs if they offer)`, which both sides compute alike. Advert tags use `SHA-256("baraabar/advert-key/v0" ‖ groupId)` as the key. Group IDs aren't secret yet, so this only filters out unrelated phones. Both are removed in Phase 4: QR join replaces the flag, and keys come from the group secret. | Offering sends your groups to any nearby Baraabar phone, so it is for testing only | `SyncConfig.offerAllGroups`, `AdvertTags.keyFor` |
+| A29 | **Engine timing:** 1 s tick, 3 s + 0–1 s fallback before the non-central phone connects, 60 s cooldown after a successful sync, backoff 1 s doubling to 60 s with ±20% jitter, at most 3 sessions at once, 15 s connect-and-setup timeout, and a peer counts as gone after 10 s unheard | Shorter cooldowns sync sooner but cost battery; tuned in Phase 6 with measurements | `CoordinatorConfig`, `BleTransport.PEER_EXPIRY_MS` |
+| A30 | **Phase 3 runs only while the app is open,** and the debug screen keeps the screen on. Background sync through a foreground service is Phase 5. | — | `MainActivity` |
 
 ---
 
@@ -294,7 +298,7 @@ You approved these on 2026-12-26 as defaults. Each one says **where it lives in 
 |---|---|---|
 | 1 | `:domain`: Money, amount parsing and formatting, splits, balances, pairwise debts, simplification, HLC, event payloads and codec, and a deterministic projector. `:data`: a Room event log (local, append-only, hash-chained per device; **unsigned until Phase 4**) and a repository that exposes the projected state as a Flow. | Unit and property tests (balances sum to 0; splits sum to the amount; shuffled or duplicated events give the same state) |
 | 2 | **Done.** Conflict rules (concurrent-edit detection; delete wins), the `:sync` module (`EventStore`, ingest validation, wire protocol, `SyncSession`, `Transport`/`Link`), and fakes: `InMemoryEventStore`, `InMemoryNetwork` with fault injection, `SimPhone`. Room implements the same store. | Shared store contract run against both stores; A–B–C relay; 40 random 3–4-phone histories with drops, concurrent edits and clocks a day off converge, with event counts checked; resume after a drop; 5,000 events from 20 authors; forked-history detection |
-| 3 | `:ble`: advertising, scanning, GATT in both roles, MTU, chunking, backoff, and a debug sync screen | Framing and chunking JVM tests, plus a manual 2-phone check |
+| 3 | **Built; phone check pending.** `FramedLink` (chunking with CRC), adverts and schedule, connection rule, backoff, `SyncCoordinator`; `:ble` (advertiser, scanner, GATT server and client, permission rules); `:app` with a debug sync screen; a CI check that no manifest requests INTERNET | Framing tests for every MTU and for loss, duplication, reordering and corruption; the coordinator in virtual time (one session per pair, relay, backoff, cooldown, Sync now, crash isolation); the manual phone checklist in `docs/MANUAL_TESTS.md` |
 | 4 | Keystore identity, the handshake, signatures, QR invites, removal and rotation | Tampered, replayed, unauthorised and equivocating events; handshake MITM |
 | 5 | All screens, accessibility, the foreground service, backup and restore, and device linking | ViewModel tests, Compose UI tests, backup round trip |
 | 6 | The 3-phone checklist, measurements on real phones, and the README (diagram, protocol, threat model, limitations) | — |

@@ -236,18 +236,26 @@ class SimulationTest {
         val network = InMemoryNetwork()
         val ta = network.transport("A")
         val tb = network.transport("B")
-        assertThrows<LinkClosedException> { ta.connect(PeerHandle("B")) }
+        val advertB = com.baraabar.sync.advert.Advert(1, 7, 9)
+        tb.advertise(advertB)
+        assertThrows<LinkClosedException> { ta.connect(PeerHandle("B", advertB)) }
 
         network.setInRange("A", "B", true)
-        assertEquals(setOf(PeerHandle("B")), ta.nearby.first())
-        val outgoing = ta.connect(PeerHandle("B"))
+        assertEquals(setOf(PeerHandle("B", advertB)), ta.nearby.first())
+        val outgoing = ta.connect(PeerHandle("B", advertB))
         val incoming = tb.incoming.first()
         val (ra, rb) = runBoth(a.session(), outgoing, b.session(), incoming)
         assertTrue(ra.isSuccess && rb.isSuccess)
         assertEquals(a.state(group), b.state(group))
 
+        assertEquals("B", outgoing.remoteHandleId)
+        assertEquals("A", incoming.remoteHandleId)
+
         network.setInRange("A", "B", false)
         assertEquals(emptySet<PeerHandle>(), ta.nearby.first())
+        network.setInRange("A", "B", true)
+        tb.advertise(null)
+        assertEquals(emptySet<PeerHandle>(), ta.nearby.first(), "a phone that stops advertising disappears")
     }
 
     @Test

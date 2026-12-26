@@ -14,6 +14,7 @@ sealed interface CommandError {
     data object GroupAlreadyExists : CommandError
     data object InvalidName : CommandError
     data object ExpenseNotFound : CommandError
+    data object MemberNotFound : CommandError
 
     /** Restore the expense before editing it (assumption A20). */
     data object ExpenseIsDeleted : CommandError

@@ -24,6 +24,16 @@ jobs:
       - name: Unit tests
         run: ./gradlew test --stacktrace
 
+      # Building the debug APK also fails if any merged manifest requests INTERNET.
+      - name: Build debug APK and check permissions
+        run: ./gradlew :app:assembleDebug :app:checkReleaseNoInternetPermission --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: baraabar-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v4

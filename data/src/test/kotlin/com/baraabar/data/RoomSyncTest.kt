@@ -4,6 +4,8 @@ import app.cash.turbine.test
 import com.baraabar.domain.expense.Category
 import com.baraabar.domain.expense.ExpenseDetails
 import com.baraabar.domain.split.SplitSpec
+import com.baraabar.data.repository.CommandError
+import com.baraabar.data.repository.CommandResult
 import com.baraabar.sync.session.SyncConfig
 import com.baraabar.sync.store.EventIngestor
 import com.baraabar.sync.testing.InMemoryLinkPair
@@ -125,5 +127,25 @@ class RoomSyncTest {
         val (done, _) = sync()
         assertTrue(done.isSuccess)
         assertEquals(peer.state(g), data.repo.observeGroup(g).first()!!.state)
+    }
+
+    @Test
+    fun `a group received by debug joining can be claimed as mine`(): Unit = runBlocking {
+        val g = SimIds.group(9)
+        val bob = SimIds.member(2)
+        peer.createGroup(g, SimIds.member(1))
+        peer.addMember(g, bob)
+        val pair = InMemoryLinkPair()
+        val (mine, _) = runBoth(data.session(), pair.a, peer.session(SyncConfig(offerAllGroups = true)), pair.b)
+        assertTrue(mine.isSuccess)
+
+        assertEquals(null, data.repo.observeGroup(g).first()!!.myMemberId)
+        assertEquals(CommandResult.Rejected(CommandError.MemberNotFound), data.repo.setMyMember(g, SimIds.member(7)))
+        assertEquals(CommandResult.Rejected(CommandError.GroupNotFound), data.repo.setMyMember(SimIds.group(8), bob))
+        data.repo.setMyMember(g, bob).value()
+        assertEquals(bob, data.repo.observeGroup(g).first()!!.myMemberId)
+        val summary = data.repo.observeGroups().first().single { it.groupId == g }
+        assertEquals(bob, summary.myMemberId)
+        assertEquals(2, summary.eventCount)
     }
 }

@@ -6,6 +6,7 @@ import com.baraabar.domain.id.EventId
 import com.baraabar.domain.id.GroupId
 import com.baraabar.domain.time.Hlc
 import com.baraabar.sync.session.SyncStatusStore
+import com.baraabar.sync.store.EquivocationProof
 import com.baraabar.sync.store.EventLog
 import com.baraabar.sync.store.EventStore
 import com.baraabar.sync.store.Head
@@ -43,7 +44,16 @@ class RoomEventStore(
 
         override suspend fun maxHlc(): Hlc? = dao.maxHlc()?.let { Hlc(it.wallMs, it.counter) }
 
+        override suspend fun eventsOfTypes(groupId: GroupId, types: Set<Int>): List<StoredEvent> =
+            StoredEvents.fromEntities(dao.ofTypes(groupId.hex, types.toList()))
+
         override suspend fun insert(event: StoredEvent) = dao.insert(StoredEvents.toEntity(event, wallClock()))
+
+        override suspend fun insertProof(proof: EquivocationProof) =
+            dao.insertProof(ProofEntity(proof.groupId.hex, proof.author.hex, proof.seq, proof.first, proof.second))
+
+        override suspend fun proofs(groupId: GroupId): List<EquivocationProof> =
+            dao.proofs(groupId.hex).map { EquivocationProof(GroupId(it.groupId), DeviceId(it.author), it.seq, it.first, it.second) }
     }
 }
 

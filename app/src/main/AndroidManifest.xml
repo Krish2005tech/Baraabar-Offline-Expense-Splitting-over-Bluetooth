@@ -5,6 +5,10 @@
     <!-- Baraabar never uses the network. Removed even if a library asks for it; the build also checks. -->
     <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
 
+    <!-- Only to read invite QR codes; joining also works by pasting the invite text. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
     <!--
       Android's own backup would copy group data to a cloud account, so it's off.
       Phase 5 adds Baraabar's encrypted backup file instead.

@@ -7,13 +7,14 @@ import com.baraabar.ble.BleTransport
 import com.baraabar.data.db.BaraabarDatabase
 import com.baraabar.data.db.RoomEventStore
 import com.baraabar.data.db.RoomSyncStatusStore
-import com.baraabar.data.identity.StoredDeviceIdentity
+import com.baraabar.data.keys.AndroidKeystore
+import com.baraabar.data.keys.RoomGroupKeyring
 import com.baraabar.data.repository.GroupRepository
 import com.baraabar.domain.id.IdGenerator
 import com.baraabar.domain.time.HlcClock
 import com.baraabar.sync.coordinator.SyncCoordinator
 import com.baraabar.sync.log.LocalEventWriter
-import com.baraabar.sync.session.SyncConfig
+import com.baraabar.sync.keys.advertGroups
 import com.baraabar.sync.session.SyncSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,21 +34,22 @@ class AppContainer(context: Context) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val database = BaraabarDatabase.open(context)
-    val identity = StoredDeviceIdentity(database, IdGenerator(), wallClock)
+
+    /** The device key is made in the Keystore on first use, not at startup. */
+    val identity = AndroidKeystore.deviceIdentity()
+    val keyring = RoomGroupKeyring(database, AndroidKeystore.secretWrapper())
     private val clock = HlcClock(wallClock)
     private val store = RoomEventStore(database, wallClock)
     private val syncStatus = RoomSyncStatusStore(database)
     private val writer = LocalEventWriter(store, identity, clock)
-    val repository = GroupRepository(database, writer, identity, IdGenerator())
+    val repository = GroupRepository(database, writer, identity, keyring, IdGenerator(), wallClock)
 
     val ble = BleTransport(context)
 
     val coordinator = SyncCoordinator(
         transport = ble,
-        sessions = { offerAll ->
-            SyncSession(identity.deviceId(), store, clock, wallClock, syncStatus, SyncConfig(offerAllGroups = offerAll))
-        },
-        groups = { store.transaction { groupIds() } },
+        sessions = { SyncSession(identity, store, keyring, writer, clock, wallClock, syncStatus) },
+        groups = { keyring.advertGroups() },
         monotonicMs = SystemClock::elapsedRealtime,
         wallMs = wallClock,
     )

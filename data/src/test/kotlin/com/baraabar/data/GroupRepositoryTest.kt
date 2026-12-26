@@ -5,8 +5,13 @@ import app.cash.turbine.test
 import com.baraabar.data.db.EventEntity
 import com.baraabar.data.repository.CommandError
 import com.baraabar.data.repository.CommandResult
+import com.baraabar.sync.log.deviceId
 import com.baraabar.domain.balance.Debt
+import com.baraabar.crypto.GroupKeys
+import com.baraabar.domain.event.DecodeResult
 import com.baraabar.domain.event.EventCodec
+import com.baraabar.domain.id.Blob
+import com.baraabar.domain.id.KeyIds
 import com.baraabar.domain.event.EventPayload
 import com.baraabar.domain.expense.Category
 import com.baraabar.domain.expense.ExpenseDetails
@@ -22,7 +27,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -168,8 +172,8 @@ class GroupRepositoryTest {
             assertEquals(a.id, b.body.prev)
             assertTrue("HLC must increase: ${a.hlc} -> ${b.hlc}", b.hlc > a.hlc)
         }
-        // Each stored body hashes to its ID.
-        rows.forEach { assertEquals(EventId(it.eventId), EventCodec.idOf(it.body)) }
+        // Each stored event's signed body hashes to its ID.
+        rows.forEach { assertEquals(EventId(it.eventId), EventCodec.idOf((EventCodec.decode(it.body) as DecodeResult.Ok).body)) }
     }
 
     @Test
@@ -257,12 +261,19 @@ class GroupRepositoryTest {
     }
 
     @Test
-    fun `stored bytes are exactly what the codec produced`() = runTest {
+    fun `stored events are signed by this device and the group id is bound to its key`() = runTest {
         val g = repo.createGroup("Goa trip", "Alice").value()
         val row = data.db.events().forGroup(g.hex).single()
-        val event = data.events(g).single()
-        assertTrue(event.payload is EventPayload.GroupCreated)
-        assertArrayEquals(row.body, EventCodec.encode(event.body).bytes)
+        val decoded = EventCodec.decode(row.body) as DecodeResult.Ok
+        val key = data.identity.signer().publicKey
+        assertTrue(EventCodec.verify(decoded, key))
+        assertEquals(KeyIds.deviceId(key), decoded.event.author)
+        val genesis = decoded.event.payload as EventPayload.GroupCreated
+        assertEquals(g, KeyIds.groupId(key, genesis.groupNonce.toBytes()))
+        // The secret is in the keyring, wrapped; the log holds only its commitment.
+        val secret = data.keyring.secrets().getValue(g).getValue(0)
+        assertEquals(Blob.of(GroupKeys.commitment(secret.toBytes())), genesis.secretCommitment)
+        assertFalse(data.db.keyring().secrets().single().wrapped.toList().windowed(8).contains(secret.toBytes().copyOf(8).toList()))
         assertFalse(repo.observeGroup(g).first()!!.state.history.single().change is Change.Rejected)
     }
 }

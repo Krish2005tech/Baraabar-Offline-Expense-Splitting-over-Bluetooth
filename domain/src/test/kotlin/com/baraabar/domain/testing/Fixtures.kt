@@ -1,5 +1,6 @@
 package com.baraabar.domain.testing
 
+import com.baraabar.crypto.SoftwareSigner
 import com.baraabar.domain.event.EncodedEvent
 import com.baraabar.domain.event.Event
 import com.baraabar.domain.event.EventBody
@@ -7,6 +8,7 @@ import com.baraabar.domain.event.EventCodec
 import com.baraabar.domain.event.EventPayload
 import com.baraabar.domain.expense.Category
 import com.baraabar.domain.expense.ExpenseDetails
+import com.baraabar.domain.id.Blob
 import com.baraabar.domain.id.DeviceId
 import com.baraabar.domain.id.EventId
 import com.baraabar.domain.id.ExpenseId
@@ -66,13 +68,18 @@ class TestAuthor(
     private var seq = 0L
     private var prev: EventId? = null
     private var wall = startWallMs
+    val signer = SoftwareSigner.generate()
+    val key: Blob = Blob.of(signer.publicKey)
+
+    /** A `MemberAdded` that gives [member] this device, so its events count. */
+    fun joinsAs(member: MemberId, name: String) = EventPayload.MemberAdded(member, name, device, key)
 
     fun emit(payload: EventPayload, hlc: Hlc? = null): Event = emitEncoded(payload, hlc).event
 
     fun emitEncoded(payload: EventPayload, hlc: Hlc? = null): EncodedEvent {
         seq += 1
         val stamp = hlc ?: Hlc(wall, 0).also { wall += 1_000 }
-        val encoded = EventCodec.encode(EventBody(group, device, seq, prev, stamp, payload))
+        val encoded = EventCodec.encode(EventBody(group, device, seq, prev, stamp, payload), signer)
         prev = encoded.event.id
         return encoded
     }
@@ -83,4 +90,5 @@ fun genesis(
     creator: MemberId = ALICE,
     creatorName: String = "Alice",
     currency: CurrencySpec = CurrencySpec.INR,
-) = EventPayload.GroupCreated(name, currency, creator, creatorName)
+    creatorKey: Blob = Blob("ab".repeat(91)),
+) = EventPayload.GroupCreated(name, currency, creator, creatorName, creatorKey, Blob("01".repeat(16)), Blob("02".repeat(32)))

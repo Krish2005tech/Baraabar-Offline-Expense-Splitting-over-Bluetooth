@@ -4,7 +4,12 @@ Emulators can't test Bluetooth, so these checks need real phones. Record the
 results as written, including failures. Phase 6 turns the numbers into the
 performance report.
 
-## Phase 3: Bluetooth sync with the debug screen
+## Phases 3–4: Bluetooth sync and joining with the debug screen
+
+Phase 4 changed how a phone joins: by QR invite, not the old "Offer all my
+groups" switch, which is gone. Sessions are now encrypted, so a Phase 3 build and
+a Phase 4 build won't sync with each other; install the same build on every phone.
+Installing Phase 4 over Phase 3 drops the old test data (A16).
 
 ### What you need
 
@@ -43,18 +48,21 @@ Record the phone model, Android version, and anything that didn't match.
    - If advertising shows an error such as "can't advertise", note it: that
      phone can only connect out (it should still work as long as the other phone
      can advertise).
-3. **Phone A:** switch on **Offer all my groups (test join)**.
-4. Within about 10 seconds:
+3. **Phone A:** in the group's card, next to Ravi, tap **Invite their phone**.
+   A QR code appears.
+4. **Phone B:** under **Join a group**, tap **Scan invite QR**. The first time,
+   it asks for the camera, and says why; allow it. Point it at A's code. The
+   snackbar says the invite was accepted, and a "Joining group …" line appears.
+   Close the QR on A with **Done**.
+5. Within about 10 seconds:
    - **Nearby phones** on each phone lists the other one.
    - **Sync log** on both phones shows a session marked OK. One side says
      `→ out · central, MTU …` and the other `← in · peripheral, MTU …`.
-   - **Phone B** now shows "Goa trip" with the same members, event count and
-     expense count as A.
-5. **Phone A:** switch **Offer all my groups** off again.
-6. **Phone B:** under "Who are you in this group?", pick **Ravi**.
+   - **Phone B** now shows "Goa trip" with the same event and expense count as
+     A, Ravi is marked "(you, 1 phone(s))", and the "Joining" line is gone.
 
-Record: the MTU shown in the log line, and the time from switching the engine on
-to the group appearing on B.
+Record: the MTU shown in the log line, and the time from scanning to the group
+appearing on B.
 
 ### 3. Changes in both directions
 
@@ -94,11 +102,44 @@ phones. The target is 100 events in under 10 seconds. Repeat at about 1 m and ab
 
 ### 7. Three phones: relay (optional, needs 3 phones)
 
-1. Join Phone C to the group the same way as B (step 2, with A offering).
+1. Join Phone C to the group: on A, tap **Invite new member**; on C, enter a
+   name under **Join a group** and scan the code. C appears as a new member on both A and B after their next sync.
 2. Turn off **Sync with nearby phones** on A.
 3. Add an expense on C. Sync B with C (both engines on, **Sync now** on C).
 4. Turn off C's engine. Turn A's back on, and **Sync now** on B.
 5. A should now have C's expense, which arrived through B while A and C were never connected.
+
+### 8. Security and membership (Phase 4)
+
+Keep both engines on. After each change, tap **Sync now** and wait for the log.
+
+1. **Invite used once.** On A, tap **Invite new member** and scan it with C
+   (as in step 7), and let C join. Then, on a fourth phone, or on C after
+   **Leave** and clearing the app's data, scan a photo of **the same** code. It must not
+   join: the "Joining" line stays, and A's log shows the session without a new member.
+   Tap **Cancel** on that line.
+2. **Invite expires.** On A, show an invite and wait 16 minutes before scanning
+   it with a new phone. It must not join.
+3. **Paste instead of scan.** On A, show an invite and tap **Copy text**. Send the
+   text to the joining phone any way you like (it's an offline test, so a
+   USB cable or writing it down also works), paste it under **Or paste invite
+   text**, and tap **Use pasted invite**. It should join like a scanned one.
+   Also deny the camera permission once and check that the screen still explains it.
+4. **Remove with balance warning.** On A, tap **Remove** next to C while C has
+   a non-zero balance (add a test expense on C first). A dialog states C's balance
+   and that it stays in the group; tap **Remove**. The group card on A shows
+   "secret epoch 1" and C as "left".
+5. **The new secret spreads, but not to C.** Sync A with B: B shows "secret
+   epoch 1". Bring C near A and B with sync on: C's log shows no shared group (or
+   no session at all), and C never shows epoch 1. Expenses added on C after the
+   removal never appear on A or B.
+6. **Leave.** On B, tap **Leave** (with a zero balance, there is no dialog).
+   B's card says you're not a member any more, its test-expense buttons refuse,
+   and A shows B as "left" after a sync.
+7. **New identity after reinstall.** Note the "This phone" ID on a phone, then
+   uninstall and reinstall the app (or clear its data). The ID is different, and
+   the old groups are gone from that phone. That phone rejoins as the same person through
+   **Invite their phone** for that member.
 
 ### What to send back
 

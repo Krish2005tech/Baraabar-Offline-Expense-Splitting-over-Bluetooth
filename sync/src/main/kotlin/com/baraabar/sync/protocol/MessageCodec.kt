@@ -29,12 +29,25 @@ object MessageCodec {
     private const val T_DONE = 5
     private const val T_BYE = 6
     private const val T_ABORT = 7
+    private const val T_ACCEPT = 8
+    private const val T_EVIDENCE = 9
+    private const val T_SECRET = 10
+
+    private const val MAX_TOKENS = 4096
+    private const val MAX_NAME_CHARS = 200
 
     fun encode(message: SyncMessage): ByteArray {
         val (type, body) = when (message) {
             is SyncMessage.Hello -> T_HELLO to proto.encodeToByteArray(
-                WireHello(message.protocolVersion, message.device.toBytes(), message.groups.map { it.toBytes() }, message.offersAllGroups),
+                WireHello(
+                    message.protocolVersion,
+                    message.groupTokens,
+                    message.join?.let { WireJoin(it.inviteId, it.mac, it.displayName) },
+                ),
             )
+            is SyncMessage.Accept -> T_ACCEPT to proto.encodeToByteArray(WireAccept(message.groups.map { it.toBytes() }))
+            is SyncMessage.Evidence -> T_EVIDENCE to proto.encodeToByteArray(WireEvents(message.groupId.toBytes(), 0, message.events))
+            is SyncMessage.Secret -> T_SECRET to proto.encodeToByteArray(WireSecret(message.groupId.toBytes(), message.epoch, message.secret))
             is SyncMessage.Summary -> T_SUMMARY to proto.encodeToByteArray(
                 WireHeads(message.groupId.toBytes(), 0, summaryHeads(message.heads)),
             )
@@ -56,7 +69,18 @@ object MessageCodec {
         val body = envelope.body
         when (envelope.type) {
             T_HELLO -> proto.decodeFromByteArray<WireHello>(body).let { w ->
-                SyncMessage.Hello(w.protocolVersion, device(w.device), w.groups.map(::group), w.offersAllGroups)
+                if (w.groupTokens.size > MAX_TOKENS) throw ProtocolException("Too many group tokens")
+                val join = w.join?.let {
+                    if (it.displayName.length > MAX_NAME_CHARS) throw ProtocolException("Name too long")
+                    SyncMessage.JoinRequest(it.inviteId, it.mac, it.displayName)
+                }
+                SyncMessage.Hello(w.protocolVersion, w.groupTokens, join)
+            }
+            T_ACCEPT -> SyncMessage.Accept(proto.decodeFromByteArray<WireAccept>(body).groups.map(::group))
+            T_EVIDENCE -> proto.decodeFromByteArray<WireEvents>(body).let { w -> SyncMessage.Evidence(group(w.groupId), w.events) }
+            T_SECRET -> proto.decodeFromByteArray<WireSecret>(body).let { w ->
+                if (w.epoch < 0) throw ProtocolException("Negative epoch")
+                SyncMessage.Secret(group(w.groupId), w.epoch, w.secret)
             }
             T_SUMMARY -> proto.decodeFromByteArray<WireHeads>(body).let { w ->
                 SyncMessage.Summary(group(w.groupId), summaryHeads(w.heads))
@@ -125,9 +149,25 @@ internal class WireEnvelope(
 @Serializable
 internal class WireHello(
     @ProtoNumber(1) val protocolVersion: Int,
-    @ProtoNumber(2) val device: ByteArray,
-    @ProtoNumber(3) val groups: List<ByteArray> = emptyList(),
-    @ProtoNumber(4) val offersAllGroups: Boolean = false,
+    @ProtoNumber(2) val groupTokens: List<ByteArray> = emptyList(),
+    @ProtoNumber(3) val join: WireJoin? = null,
+)
+
+@Serializable
+internal class WireJoin(
+    @ProtoNumber(1) val inviteId: ByteArray,
+    @ProtoNumber(2) val mac: ByteArray,
+    @ProtoNumber(3) val displayName: String,
+)
+
+@Serializable
+internal class WireAccept(@ProtoNumber(1) val groups: List<ByteArray> = emptyList())
+
+@Serializable
+internal class WireSecret(
+    @ProtoNumber(1) val groupId: ByteArray,
+    @ProtoNumber(2) val epoch: Int,
+    @ProtoNumber(3) val secret: ByteArray,
 )
 
 @Serializable

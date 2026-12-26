@@ -27,6 +27,19 @@ class StoredEvent(
     }
 }
 
+/**
+ * Two validly signed events by the same author with the same seq: proof that
+ * the device (or a clone of its key) forked its history. Anyone can check it
+ * with the author's public key, so it's safe to relay (assumption A24).
+ */
+class EquivocationProof(
+    val groupId: GroupId,
+    val author: DeviceId,
+    val seq: Long,
+    val first: ByteArray,
+    val second: ByteArray,
+)
+
 /** The newest event held from one author in one group. */
 data class Head(val seq: Long, val eventId: EventId)
 
@@ -57,6 +70,13 @@ interface EventLog {
     /** Events by [author] with `seq > afterSeq`, in seq order, at most [limit]. */
     suspend fun eventsAfter(groupId: GroupId, author: DeviceId, afterSeq: Long, limit: Int): List<StoredEvent>
     suspend fun allEvents(groupId: GroupId): List<StoredEvent>
+
+    /** Events whose type code is in [types], in no particular order. Used to find device keys. */
+    suspend fun eventsOfTypes(groupId: GroupId, types: Set<Int>): List<StoredEvent>
     suspend fun maxHlc(): Hlc?
     suspend fun insert(event: StoredEvent)
+
+    /** Keeps one proof per (author, seq); a second proof for the same pair is ignored. */
+    suspend fun insertProof(proof: EquivocationProof)
+    suspend fun proofs(groupId: GroupId): List<EquivocationProof>
 }

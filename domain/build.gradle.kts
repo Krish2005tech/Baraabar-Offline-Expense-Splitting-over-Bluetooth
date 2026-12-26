@@ -20,6 +20,8 @@ kotlin {
 }
 
 dependencies {
+    // Event signatures (ECDSA P-256) and key handling; pure JVM.
+    api(project(":crypto"))
     // Compact, standard protobuf encoding for event bodies (smaller than JSON over BLE).
     implementation(libs.kotlinx.serialization.protobuf)
 

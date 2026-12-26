@@ -1,6 +1,6 @@
 # What is left
 
-Status as of Phase 3 (commit `1692775`). Phases follow the plan in
+Status as of Phase 4. Phases follow the plan in
 [docs/DESIGN.md](docs/DESIGN.md) §11.
 
 | Phase | Status |
@@ -8,33 +8,41 @@ Status as of Phase 3 (commit `1692775`). Phases follow the plan in
 | 1. Expenses, splits, balances, local event log | Done |
 | 2. Merge rules, sync protocol, multi-phone simulation | Done |
 | 3. BLE transport, sync engine, debug screen | Built; **phone check pending** |
-| 4. Security: keys, signatures, handshake, QR invites | Not started |
+| 4. Security: keys, signatures, handshake, QR invites | Built; **phone check pending** |
 | 5. Real screens, background sync, backup and restore | Not started |
 | 6. Real-phone measurements and final docs | Not started |
 
-## Right now: Phase 3 phone check
+## Right now: phone check (Phases 3–4)
 
-- [ ] Run [docs/MANUAL_TESTS.md](docs/MANUAL_TESTS.md) on 2 phones (3 for the relay test), ideally different makes.
-- [ ] Record the 100-event sync time, MTU and KB/s (target: under 10 s).
-- [ ] Fix any Bluetooth problems found, before Phase 4 adds encryption on top.
+- [ ] Run [docs/MANUAL_TESTS.md](docs/MANUAL_TESTS.md) on 2 phones (3 for the relay
+      and removal tests), ideally different makes, including section 8.
+- [ ] Record the 100-event sync time, MTU and KB/s (target: under 10 s). Encryption
+      and signatures add work per event, so this is the number that matters now.
+- [ ] Check the Keystore on real hardware: key made on first use, signing works,
+      wrapped secrets read back after an app restart. None of this runs under Robolectric.
+- [ ] Check QR scanning in poor light and at an angle, and on a phone without a camera (paste).
+- [ ] Fix whatever these turn up.
 
-## Phase 4: security and real membership
+## Phase 4: done (on the JVM)
 
-- [ ] Device identity from an Android Keystore key, replacing the random ID (A17).
-- [ ] Sign every event; reject bad signatures, unknown authors and non-members.
-- [ ] Authenticated, encrypted session handshake (SIGMA-style ECDH P-256 → AES-256-GCM),
-      replacing the plaintext sessions (A26).
-- [ ] Group membership tokens in `Hello` instead of plaintext group IDs (A26).
-- [ ] Advert keys derived from the group secret (A28).
-- [ ] QR invites (group ID, group secret, inviter fingerprint) using CameraX and ZXing,
-      replacing add-member-by-name (A21) and the test-only "Offer all my groups" switch (A28).
-- [ ] Leave and remove a member, with a warning if their balance isn't zero.
-- [ ] Rotate the group secret after a removal.
-- [ ] Keep and relay proof of forked histories (equivocation), and exclude the
-      offending author's later events (A24).
-- [ ] Link sync status to members rather than devices (A25).
-- [ ] Threat model section completed and tests: tampering, replay, unauthorised
-      events, equivocation, a man-in-the-middle on the handshake.
+Built and tested on the JVM, not yet on phones: Keystore identity (A17), signed
+events, the SIGMA-I handshake and AES-GCM sessions (A26), group tokens, advert keys
+from the group secret (A28), QR invites with single use and expiry (A35), leave and
+remove with a balance warning and cutoffs (A32), secret rotation, and equivocation
+proofs that are relayed and left out of every projection (A24). Threat model:
+DESIGN.md §9a.
+
+Measured on the build machine's JVM (not a phone) in `SimulationTest`: signing
+5,000 events took about 4 s; storing them, with signature checks, about 11–12 s;
+syncing them to a second simulated phone about 15 s. That is about 2 ms per checked
+event, mostly ECDSA verification in the desktop JDK. Phones use a different
+provider (Conscrypt), so the phone figure has to be measured in Phase 6. A typical
+signed expense event is 299 bytes.
+
+Carried over to Phase 5:
+- [ ] Show sync status per member rather than per device (A25).
+- [ ] Revoking a single device (`DeviceRevoked`) has rules and tests in the projector,
+      but no button yet.
 
 ## Phase 5: the real app
 
@@ -49,7 +57,9 @@ Status as of Phase 3 (commit `1692775`). Phases follow the plan in
 - [ ] Foreground service, so sync works with the app in the background (A30).
 - [ ] Encrypted backup file (Argon2id + AES-GCM through the Storage Access
       Framework) and restore, with a new device ID after restore.
-- [ ] Recovery from a nearby member, and linking a second device.
+- [ ] Recovery from a nearby member as a guided flow. The mechanism exists: an
+      invite for an existing member links the new phone (`DeviceLinked`); the
+      restored phone gets a new device ID.
 - [ ] String resources and ViewModel/Compose UI tests.
 
 ## Phase 6: prove it
@@ -62,7 +72,9 @@ Status as of Phase 3 (commit `1692775`). Phases follow the plan in
 
 ## Known gaps and stand-ins until then
 
-- Sync is unencrypted and unauthenticated (A26). **Don't use with real data yet.**
-- Joining a group is via the test-only "Offer all my groups" switch (A28).
+- Security is built but unaudited and untested on phones. **Don't use with real data yet.**
+- The app is still the developer screen; the real screens are Phase 5.
+- A Phase 3 build can't sync with a Phase 4 build (protocol version 2), and
+  upgrading drops Phase 1–3 test data (A16).
 - Sync runs only while the app is open; the debug screen keeps the display on (A30).
 - The toolchain is pinned to older versions on purpose (A14); upgrading is a separate task.

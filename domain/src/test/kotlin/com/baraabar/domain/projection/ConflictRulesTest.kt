@@ -30,7 +30,7 @@ class ConflictRulesTest {
     private fun amount(v: Long): ExpenseDetails = details(v, mapOf(ALICE to v), SplitSpec.Equal(setOf(ALICE, BOB)))
 
     private val g = phoneA.emit(genesis(), Hlc(1_000, 0))
-    private val addBob = phoneA.emit(EventPayload.MemberAdded(BOB, "Bob"), Hlc(1_001, 0))
+    private val addBob = phoneA.emit(phoneB.joinsAs(BOB, "Bob"), Hlc(1_001, 0))
     private val created = phoneA.emit(EventPayload.ExpenseCreated(e1, amount(100)), Hlc(2_000, 0))
     private val base = listOf(g, addBob, created)
 

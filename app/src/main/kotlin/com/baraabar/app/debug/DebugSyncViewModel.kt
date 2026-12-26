@@ -9,16 +9,23 @@ import com.baraabar.app.AppContainer
 import com.baraabar.ble.BleEnvironment
 import com.baraabar.ble.BleReadiness
 import com.baraabar.ble.BleTransportStatus
+import com.baraabar.data.repository.CommandError
 import com.baraabar.data.repository.CommandResult
+import com.baraabar.data.repository.InviteTicket
 import com.baraabar.data.repository.GroupSummary
 import com.baraabar.data.repository.GroupSyncStatus
 import com.baraabar.domain.expense.Category
 import com.baraabar.domain.expense.ExpenseDetails
 import com.baraabar.domain.id.GroupId
 import com.baraabar.domain.id.MemberId
+import com.baraabar.domain.id.DeviceId
+import com.baraabar.domain.money.AmountFormatter
+import com.baraabar.domain.projection.DeviceRecord
 import com.baraabar.domain.projection.Member
 import com.baraabar.domain.split.SplitSpec
 import com.baraabar.sync.coordinator.CoordinatorState
+import com.baraabar.sync.keys.PendingJoin
+import com.baraabar.sync.log.deviceId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,19 +42,30 @@ import kotlin.random.Random
 data class GroupDebug(
     val summary: GroupSummary,
     val members: List<Member>,
+    val devices: List<DeviceRecord>,
     val myMemberId: MemberId?,
     val sync: GroupSyncStatus,
+    /** Devices proven to have forked their history; their later events are ignored. */
+    val equivocators: Set<DeviceId>,
+    val secretEpoch: Int,
 )
+
+/** A command that needs a second "yes", such as removing someone who still owes money. */
+data class Confirmation(val question: String, val confirmLabel: String, val action: () -> Unit)
 
 data class DebugUiState(
     val readiness: BleReadiness,
     /** What the user switched on; the engine runs only while Bluetooth is also ready. */
     val engineWanted: Boolean = false,
-    val offerAllGroups: Boolean = false,
     val deviceId: String = "",
     val coordinator: CoordinatorState = CoordinatorState(),
     val radio: BleTransportStatus = BleTransportStatus(),
     val groups: List<GroupDebug> = emptyList(),
+    /** Invites scanned on this phone, waiting for a sync with the inviter. */
+    val pendingJoins: List<PendingJoin> = emptyList(),
+    /** The invite currently shown as a QR code. */
+    val invite: InviteTicket? = null,
+    val confirmation: Confirmation? = null,
     /** Label of the command in progress, if any. */
     val busy: String? = null,
     val message: String? = null,
@@ -64,6 +82,8 @@ class DebugSyncViewModel(
     private val deviceId = MutableStateFlow("")
     private val busy = MutableStateFlow<String?>(null)
     private val message = MutableStateFlow<String?>(null)
+    private val invite = MutableStateFlow<InviteTicket?>(null)
+    private val confirmation = MutableStateFlow<Confirmation?>(null)
 
     private val groups = c.repository.observeGroups().flatMapLatest { list ->
         if (list.isEmpty()) {
@@ -72,7 +92,15 @@ class DebugSyncViewModel(
             combine(
                 list.map { summary ->
                     combine(c.repository.observeGroup(summary.groupId), c.repository.observeSyncStatus(summary.groupId)) { snapshot, sync ->
-                        GroupDebug(summary, snapshot?.state?.members.orEmpty(), snapshot?.myMemberId, sync)
+                        GroupDebug(
+                            summary = summary,
+                            members = snapshot?.state?.members.orEmpty(),
+                            devices = snapshot?.state?.devices.orEmpty(),
+                            myMemberId = snapshot?.myMemberId,
+                            sync = sync,
+                            equivocators = snapshot?.state?.forks?.keys.orEmpty(),
+                            secretEpoch = snapshot?.state?.secretEpoch ?: 0,
+                        )
                     }
                 },
             ) { it.toList() }
@@ -82,18 +110,32 @@ class DebugSyncViewModel(
     private data class RadioPart(
         val readiness: BleReadiness,
         val wanted: Boolean,
-        val offer: Boolean,
         val coordinator: CoordinatorState,
         val radio: BleTransportStatus,
     )
 
     private data class LocalPart(val groups: List<GroupDebug>, val deviceId: String, val busy: String?, val message: String?)
 
+    private data class JoinPart(val pending: List<PendingJoin>, val invite: InviteTicket?, val confirmation: Confirmation?)
+
     val state: StateFlow<DebugUiState> = combine(
-        combine(readiness, engineWanted, c.coordinator.offerAllGroups, c.coordinator.state, c.ble.status, ::RadioPart),
+        combine(readiness, engineWanted, c.coordinator.state, c.ble.status, ::RadioPart),
         combine(groups, deviceId, busy, message, ::LocalPart),
-    ) { r, l ->
-        DebugUiState(r.readiness, r.wanted, r.offer, l.deviceId, r.coordinator, r.radio, l.groups, l.busy, l.message)
+        combine(c.keyring.observePendingJoins(), invite, confirmation, ::JoinPart),
+    ) { r, l, j ->
+        DebugUiState(
+            readiness = r.readiness,
+            engineWanted = r.wanted,
+            deviceId = l.deviceId,
+            coordinator = r.coordinator,
+            radio = r.radio,
+            groups = l.groups,
+            pendingJoins = j.pending,
+            invite = j.invite,
+            confirmation = j.confirmation,
+            busy = l.busy,
+            message = l.message,
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DebugUiState(readiness.value))
 
     init {
@@ -115,10 +157,6 @@ class DebugSyncViewModel(
         if (engineWanted.value && readiness.value.ready) c.startSync() else c.stopSync()
     }
 
-    fun setOfferAllGroups(on: Boolean) {
-        c.coordinator.offerAllGroups.value = on
-    }
-
     fun syncNow() = c.coordinator.syncNow()
 
     fun dismissMessage() {
@@ -133,14 +171,81 @@ class DebugSyncViewModel(
         c.repository.addMember(groupId, name).describe("Member added")
     }
 
-    fun setMe(groupId: GroupId, memberId: MemberId) = command("Saving") {
-        c.repository.setMyMember(groupId, memberId).describe("Saved")
+    /** Shows a new single-use invite; with [forMember], the joining phone becomes that member's device. */
+    fun showInvite(groupId: GroupId, forMember: MemberId?) = command("Making invite") {
+        when (val r = c.repository.createInvite(groupId, forMember)) {
+            is CommandResult.Ok -> {
+                invite.value = r.value
+                "Invite ready: valid for 15 minutes, for one phone"
+            }
+            is CommandResult.Rejected -> "Refused: ${r.error}"
+        }
+    }
+
+    fun hideInvite() {
+        invite.value = null
+    }
+
+    fun acceptInvite(text: String, myName: String) = command("Reading invite") {
+        c.repository.acceptInvite(text, myName).describe("Invite accepted. Keep both phones near each other with sync on to finish joining.")
+    }
+
+    fun cancelJoin(groupId: GroupId) = command("Cancelling") {
+        c.repository.cancelJoin(groupId)
+        "Join cancelled"
+    }
+
+    fun removeMember(group: GroupDebug, member: Member) = command("Removing ${member.displayName}") {
+        val g = group.summary.groupId
+        when (val r = c.repository.removeMember(g, member.id)) {
+            is CommandResult.Ok -> "${member.displayName} removed; the group secret was rotated"
+            is CommandResult.Rejected -> {
+                val e = r.error
+                if (e is CommandError.BalanceNotSettled) {
+                    confirmation.value = Confirmation(
+                        "${member.displayName} has an unsettled balance of ${AmountFormatter.format(e.balanceMinor, group.summary.currency)}. " +
+                            "It stays in the group after removal. Remove anyway?",
+                        "Remove",
+                    ) { command("Removing ${member.displayName}") { c.repository.removeMember(g, member.id, evenIfUnsettled = true).describe("${member.displayName} removed; the group secret was rotated") } }
+                    "Needs confirmation"
+                } else {
+                    "Refused: $e"
+                }
+            }
+        }
+    }
+
+    fun leaveGroup(group: GroupDebug) = command("Leaving") {
+        val g = group.summary.groupId
+        when (val r = c.repository.leaveGroup(g)) {
+            is CommandResult.Ok -> "You left ${group.summary.name}"
+            is CommandResult.Rejected -> {
+                val e = r.error
+                if (e is CommandError.BalanceNotSettled) {
+                    confirmation.value = Confirmation(
+                        "Your balance is ${AmountFormatter.format(e.balanceMinor, group.summary.currency)}. It stays in the group after you leave. Leave anyway?",
+                        "Leave",
+                    ) { command("Leaving") { c.repository.leaveGroup(g, evenIfUnsettled = true).describe("You left ${group.summary.name}") } }
+                    "Needs confirmation"
+                } else {
+                    "Refused: $e"
+                }
+            }
+        }
+    }
+
+    fun rotateSecret(groupId: GroupId) = command("Rotating secret") {
+        c.repository.rotateSecret(groupId).describe("New group secret made; members get it at their next sync")
+    }
+
+    fun dismissConfirmation() {
+        confirmation.value = null
     }
 
     /** Random expenses paid by me and split equally: test data for the sync speed target. */
     fun addTestExpenses(group: GroupDebug, count: Int) = command("Adding $count test expenses") {
-        val payer = group.myMemberId ?: group.members.first().id
-        val everyone = group.members.map { it.id }.toSet()
+        val payer = group.myMemberId ?: return@command "You aren't a member of this group"
+        val everyone = group.members.filter { it.isActive }.map { it.id }.toSet()
         val started = SystemClock.elapsedRealtime()
         var added = 0
         repeat(count) { i ->

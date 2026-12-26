@@ -52,24 +52,60 @@ interface EventDao {
 
     @Query("SELECT COUNT(*) FROM events WHERE group_id = :groupId")
     suspend fun count(groupId: String): Int
+
+    @Query("SELECT * FROM events WHERE group_id = :groupId AND type IN (:types)")
+    suspend fun ofTypes(groupId: String, types: List<Int>): List<EventEntity>
+
+    /** A second proof for the same (group, author, seq) is ignored. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertProof(proof: ProofEntity)
+
+    @Query("SELECT * FROM equivocation_proofs WHERE group_id = :groupId")
+    suspend fun proofs(groupId: String): List<ProofEntity>
+
+    @Query("SELECT * FROM equivocation_proofs WHERE group_id = :groupId")
+    fun observeProofs(groupId: String): Flow<List<ProofEntity>>
+
+    /** Only the columns needed to know who forked where. */
+    @Query("SELECT group_id AS groupId, author, MIN(seq) AS seq FROM equivocation_proofs GROUP BY group_id, author")
+    fun observeForks(): Flow<List<ForkRow>>
 }
 
 @Dao
-interface LocalDao {
-    @Query("SELECT * FROM local_device WHERE slot = 0")
-    suspend fun device(): LocalDeviceEntity?
+interface KeyringDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSecret(secret: GroupSecretEntity)
+
+    @Query("SELECT * FROM group_secrets")
+    suspend fun secrets(): List<GroupSecretEntity>
+
+    @Query("SELECT * FROM group_secrets")
+    fun observeSecrets(): Flow<List<GroupSecretEntity>>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
-    suspend fun insertDevice(device: LocalDeviceEntity)
+    suspend fun insertInvite(invite: IssuedInviteEntity)
+
+    @Query("SELECT * FROM issued_invites WHERE invite_id = :inviteId")
+    suspend fun invite(inviteId: String): IssuedInviteEntity?
+
+    /** Returns 1 only for the call that actually used the invite. */
+    @Query("UPDATE issued_invites SET used = 1 WHERE invite_id = :inviteId AND used = 0 AND expires_at_ms > :nowMs")
+    suspend fun markUsed(inviteId: String, nowMs: Long): Int
+
+    @Query("DELETE FROM issued_invites WHERE expires_at_ms <= :nowMs OR used = 1")
+    suspend fun deleteFinishedInvites(nowMs: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertMembership(membership: LocalMembershipEntity)
+    suspend fun upsertPendingJoin(join: PendingJoinEntity)
 
-    @Query("SELECT * FROM local_membership WHERE group_id = :groupId")
-    suspend fun membership(groupId: String): LocalMembershipEntity?
+    @Query("SELECT * FROM pending_joins")
+    suspend fun pendingJoins(): List<PendingJoinEntity>
 
-    @Query("SELECT * FROM local_membership")
-    fun observeMemberships(): Flow<List<LocalMembershipEntity>>
+    @Query("SELECT * FROM pending_joins")
+    fun observePendingJoins(): Flow<List<PendingJoinEntity>>
+
+    @Query("DELETE FROM pending_joins WHERE group_id = :groupId")
+    suspend fun deletePendingJoin(groupId: String)
 }
 
 @Dao

@@ -1,11 +1,13 @@
 package com.baraabar.sync
 
 import com.baraabar.sync.advert.Advert
+import com.baraabar.sync.advert.AdvertGroup
 import com.baraabar.sync.advert.AdvertSchedule
 import com.baraabar.sync.advert.AdvertTags
 import com.baraabar.sync.coordinator.Backoff
 import com.baraabar.sync.coordinator.ConnectionPolicy
-import com.baraabar.sync.testing.SimIds
+import com.baraabar.domain.id.GroupId
+import com.baraabar.sync.testing.TestKeys
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.int
 import io.kotest.property.checkAll
@@ -19,17 +21,20 @@ import org.junit.jupiter.api.Test
 import kotlin.random.Random
 
 class AdvertTest {
-    private val g1 = SimIds.group(1)
-    private val g2 = SimIds.group(2)
-    private val g3 = SimIds.group(3)
+    private val g1 = TestKeys.group(1)
+    private val g2 = TestKeys.group(2)
+    private val g3 = TestKeys.group(3)
+    private fun group(id: GroupId, vararg epochs: Int) = AdvertGroup.of(id, epochs.associateWith { TestKeys.secret(id, it) })
+    private val a1 = group(g1, 0)
+    private val a2 = group(g2, 0)
+    private val a3 = group(g3, 0)
 
     @Test
     fun `advert is 9 bytes and round-trips`() {
-        val advert = Advert(Advert.VERSION or Advert.FLAG_OPEN, -5, 0x7fffffff)
+        val advert = Advert(Advert.VERSION, -5, 0x7fffffff)
         val bytes = advert.toBytes()
         assertEquals(9, bytes.size)
         assertEquals(advert, Advert.fromBytes(bytes))
-        assertTrue(advert.isOpen)
         assertEquals(1, advert.version)
         assertNull(Advert.fromBytes(ByteArray(8)))
         assertNull(Advert.fromBytes(ByteArray(10)))
@@ -44,40 +49,52 @@ class AdvertTest {
     }
 
     @Test
-    fun `tag identifies the group only to phones that know it`() {
+    fun `tag identifies the group only to phones that hold its secret`() {
         val schedule = AdvertSchedule(Random(1))
-        val advert = schedule.advertAt(0, listOf(g1), open = false)
-        assertEquals(g1, AdvertTags.matchingGroup(advert, listOf(g2, g1, g3)))
-        assertNull(AdvertTags.matchingGroup(advert, listOf(g2, g3)))
+        val advert = schedule.advertAt(0, listOf(a1))
+        assertEquals(g1, AdvertTags.matchingGroup(advert, listOf(a2, a1, a3)))
+        assertNull(AdvertTags.matchingGroup(advert, listOf(a2, a3)))
+        // Knowing the group ID alone is not enough: the key comes from the secret.
+        val guessed = AdvertGroup(g1, listOf(g1.toBytes() + ByteArray(16)))
+        assertNull(AdvertTags.matchingGroup(advert, listOf(guessed)))
         assertFalse(advert.toBytes().toList().windowed(4).any { w -> g1.toBytes().toList().windowed(4).contains(w) },
             "no 4-byte run of the group ID appears in the advert")
     }
 
     @Test
+    fun `after a rotation, phones advertise the new key and still recognise the old one`() {
+        val rotated = group(g1, 0, 1)
+        val advert = AdvertSchedule(Random(5)).advertAt(0, listOf(rotated))
+        assertNull(AdvertTags.matchingGroup(advert, listOf(a1)), "a phone with only the old secret, such as a removed member, no longer recognises it")
+        val lagging = AdvertSchedule(Random(6)).advertAt(0, listOf(a1))
+        assertEquals(g1, AdvertTags.matchingGroup(lagging, listOf(rotated)), "a member who missed the rotation is still found")
+    }
+
+    @Test
     fun `nonce rotates every 5 minutes, and immediately if the clock goes backwards`() {
         val s = AdvertSchedule(Random(2))
-        val first = s.advertAt(1_000_000, listOf(g1), false)
-        assertEquals(first, s.advertAt(1_000_000 + 299_999, listOf(g1), false).copy())
-        val rotated = s.advertAt(1_000_000 + 300_000, listOf(g1), false)
+        val first = s.advertAt(1_000_000, listOf(a1))
+        assertEquals(first, s.advertAt(1_000_000 + 299_999, listOf(a1)).copy())
+        val rotated = s.advertAt(1_000_000 + 300_000, listOf(a1))
         assertNotEquals(first.nonce, rotated.nonce)
-        assertEquals(g1, AdvertTags.matchingGroup(rotated, listOf(g1)))
-        val back = s.advertAt(5, listOf(g1), false)
+        assertEquals(g1, AdvertTags.matchingGroup(rotated, listOf(a1)))
+        val back = s.advertAt(5, listOf(a1))
         assertNotEquals(rotated.nonce, back.nonce)
     }
 
     @Test
     fun `phone in several groups advertises each in turn every 15 seconds`() {
         val s = AdvertSchedule(Random(3))
-        val groups = listOf(g3, g1, g2)
-        val seen = (0 until 6).map { slot -> AdvertTags.matchingGroup(s.advertAt(slot * 15_000L + 7, groups, false), groups) }
-        assertEquals(listOf(g1, g2, g3, g1, g2, g3), seen, "sorted order, one slot each")
+        val groups = listOf(a3, a1, a2)
+        val seen = (0 until 6).map { slot -> AdvertTags.matchingGroup(s.advertAt(slot * 15_000L + 7, groups), groups) }
+        val order = listOf(g1, g2, g3).sorted()
+        assertEquals(order + order, seen, "sorted order, one slot each")
     }
 
     @Test
     fun `phone with no groups advertises a tag that matches nothing`() {
-        val advert = AdvertSchedule(Random(4)).advertAt(0, emptyList(), open = true)
-        assertNull(AdvertTags.matchingGroup(advert, listOf(g1, g2, g3)))
-        assertTrue(advert.isOpen)
+        val advert = AdvertSchedule(Random(4)).advertAt(0, emptyList())
+        assertNull(AdvertTags.matchingGroup(advert, listOf(a1, a2, a3)))
         assertTrue(AdvertTags.isCompatible(advert))
         assertFalse(AdvertTags.isCompatible(advert.copy(flags = 2)))
     }

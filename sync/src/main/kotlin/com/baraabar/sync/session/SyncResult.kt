@@ -14,12 +14,6 @@ data class SyncConfig(
     val byeTimeoutMs: Long = 2_000,
     /** Peer timestamps further ahead than this raise a clock warning (assumption A6). */
     val clockSkewWarningMs: Long = com.baraabar.domain.policy.Policy.clockSkewWarningMs,
-    /**
-     * Debug joining (assumption A28): sync every group this phone holds with
-     * any peer, so a new phone can receive a group before QR join exists
-     * (Phase 4). Only the debug screen can turn it on.
-     */
-    val offerAllGroups: Boolean = false,
 )
 
 enum class FailureReason {
@@ -29,6 +23,9 @@ enum class FailureReason {
     PEER_ABORTED,
     UNSUPPORTED_VERSION,
     SELF_CONNECTION,
+
+    /** The peer's handshake failed: a wrong key, a tampered message, or not a Baraabar phone. */
+    HANDSHAKE_FAILED,
 }
 
 sealed interface SyncOutcome {
@@ -46,12 +43,16 @@ data class GroupSyncStats(
     val stuckAuthors: Set<DeviceId>,
     /**
      * Authors whose history differs between the two phones at the same seq:
-     * evidence of tampering or of a cloned device (equivocation). Phase 4 keeps
-     * the conflicting events as proof.
+     * evidence of tampering or of a cloned device (equivocation). Both sides
+     * send their version, so each ends up with a verifiable proof.
      */
     val divergentAuthors: Set<DeviceId>,
     /** Both sides finished this group. If false, the next session resumes it. */
     val completed: Boolean,
+    /** New equivocation proofs stored during this session. */
+    val proofsReceived: Int = 0,
+    /** Group secrets received and accepted (after a rotation we hadn't got the secret for). */
+    val secretsReceived: Int = 0,
 )
 
 /**
@@ -69,6 +70,10 @@ data class SyncResult(
     val bytesSent: Long,
     val bytesReceived: Long,
     val durationMs: Long,
+    /** The group this phone joined in this session with an invite, if any. */
+    val joinedGroup: GroupId? = null,
+    /** This phone tried to join with an invite and the inviter refused, or the result didn't check out. */
+    val joinRejected: Boolean = false,
 ) {
     val isSuccess: Boolean get() = outcome == SyncOutcome.Completed
     val eventsReceived: Int get() = groups.sumOf { it.eventsReceived }

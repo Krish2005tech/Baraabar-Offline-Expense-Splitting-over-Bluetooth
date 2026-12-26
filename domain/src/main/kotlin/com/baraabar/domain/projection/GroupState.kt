@@ -3,6 +3,7 @@ package com.baraabar.domain.projection
 import com.baraabar.domain.balance.Debt
 import com.baraabar.domain.expense.ExpenseDetails
 import com.baraabar.domain.expense.Settlement
+import com.baraabar.domain.id.Blob
 import com.baraabar.domain.id.DeviceId
 import com.baraabar.domain.id.EventId
 import com.baraabar.domain.id.ExpenseId
@@ -21,8 +22,14 @@ data class GroupState(
     val name: String,
     val currency: CurrencySpec,
     val createdBy: MemberId,
-    /** Sorted by member ID. */
+    /** Sorted by member ID. Includes members who left or were removed (flagged), since balances keep them. */
     val members: List<Member>,
+    /** Every device that ever belonged to the group, sorted by device ID. */
+    val devices: List<DeviceRecord>,
+    /** The newest group-secret epoch (0 until the first rotation). */
+    val secretEpoch: Int,
+    /** Accepted commitments to each epoch's secret, which a received secret must match. */
+    val secretCommitments: Map<Int, Blob>,
     /** Includes deleted expenses (flagged), so they can be shown and restored. */
     val expenses: List<ExpenseRecord>,
     val settlements: List<SettlementRecord>,
@@ -37,8 +44,22 @@ data class GroupState(
     val eventCount: Int,
     /** The newest HLC among the group's events. */
     val latestHlc: Hlc,
+    /**
+     * Devices proven to have signed two different events with one seq, and that
+     * seq. Their events from it on are left out (see [GroupProjector.project]).
+     */
+    val forks: Map<DeviceId, Long> = emptyMap(),
 ) {
     fun member(id: MemberId): Member? = members.firstOrNull { it.id == id }
+    fun device(id: DeviceId): DeviceRecord? = devices.firstOrNull { it.id == id }
+    val activeMembers: List<Member> get() = members.filter { it.isActive }
+
+    /** A device that may still write events and receive the group secret. */
+    fun isActiveDevice(id: DeviceId): Boolean = device(id)?.isActive == true
+
+    /** The member a device belongs to, if it's known. */
+    fun memberOf(device: DeviceId): Member? = device(device)?.let { member(it.member) }
+    fun devicesOf(member: MemberId): List<DeviceRecord> = devices.filter { it.member == member }
     fun expense(id: ExpenseId): ExpenseRecord? = expenses.firstOrNull { it.id == id }
     fun settlement(id: SettlementId): SettlementRecord? = settlements.firstOrNull { it.id == id }
     val activeExpenses: List<ExpenseRecord> get() = expenses.filterNot { it.isDeleted }
@@ -50,7 +71,26 @@ data class Member(
     val displayName: String,
     val addedBy: DeviceId,
     val addedAt: Hlc,
+    /** False once the member left or was removed; they keep their balance. */
+    val isActive: Boolean = true,
 )
+
+/**
+ * A device and its public key, as introduced by `GroupCreated`,
+ * `MemberAdded` or `DeviceLinked`.
+ *
+ * @property cutoff set when the device was revoked or its member removed:
+ *   its events with a higher seq are ignored
+ */
+data class DeviceRecord(
+    val id: DeviceId,
+    val member: MemberId,
+    val publicKey: Blob,
+    val addedBy: DeviceId,
+    val cutoff: Long? = null,
+) {
+    val isActive: Boolean get() = cutoff == null
+}
 
 /** One version of an expense: the original or an edit. */
 data class ExpenseVersion(
@@ -115,7 +155,14 @@ data class HistoryEntry(
 sealed interface Change {
     data class GroupCreated(val name: String, val creator: MemberId) : Change
     data class GroupRenamed(val from: String, val to: String) : Change
-    data class MemberAdded(val member: MemberId, val displayName: String) : Change
+    /** @property rejoined the member had left or been removed before */
+    data class MemberAdded(val member: MemberId, val displayName: String, val rejoined: Boolean = false) : Change
+
+    /** @property left the member's own device wrote it */
+    data class MemberRemoved(val member: MemberId, val displayName: String, val left: Boolean) : Change
+    data class DeviceLinked(val member: MemberId, val device: DeviceId) : Change
+    data class DeviceRevoked(val member: MemberId, val device: DeviceId) : Change
+    data class SecretRotated(val epoch: Int) : Change
     data class ExpenseAdded(val expenseId: ExpenseId, val details: ExpenseDetails) : Change
     /**
      * @property replacedConcurrentEdit set when this edit beat a concurrent
@@ -161,4 +208,24 @@ enum class RejectionReason {
     DUPLICATE_SETTLEMENT,
     UNKNOWN_SETTLEMENT,
     INVALID_SETTLEMENT,
+
+    /** The author device was never introduced by a membership event. */
+    UNKNOWN_AUTHOR,
+
+    /** The author was removed or revoked, and this event is after its cutoff. */
+    AUTHOR_REMOVED,
+    UNKNOWN_MEMBER,
+
+    /** Linking a device to, or removing, a member who already left. */
+    MEMBER_INACTIVE,
+
+    /** The device already belongs to the group. */
+    DEVICE_IN_USE,
+    UNKNOWN_DEVICE,
+
+    /** A removal's cutoffs name devices that aren't the member's. */
+    BAD_CUTOFFS,
+
+    /** A rotation that isn't to the next epoch, for example a concurrent one that lost. */
+    STALE_EPOCH,
 }

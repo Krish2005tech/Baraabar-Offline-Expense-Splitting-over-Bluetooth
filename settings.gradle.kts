@@ -17,6 +17,7 @@ dependencyResolutionManagement {
 rootProject.name = "baraabar"
 
 include(":domain")
+include(":crypto")
 include(":sync")
 include(":data")
 include(":ble")

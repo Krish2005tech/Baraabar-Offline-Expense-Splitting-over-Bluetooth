@@ -5,6 +5,7 @@ import com.baraabar.domain.id.EventId
 import com.baraabar.domain.id.GroupId
 import com.baraabar.domain.time.Hlc
 import com.baraabar.sync.session.SyncStatusStore
+import com.baraabar.sync.store.EquivocationProof
 import com.baraabar.sync.store.EventLog
 import com.baraabar.sync.store.EventStore
 import com.baraabar.sync.store.Head
@@ -23,6 +24,7 @@ class InMemoryEventStore : EventStore {
     private val mutex = Mutex()
     private val logs = HashMap<GroupId, HashMap<DeviceId, TreeMap<Long, StoredEvent>>>()
     private val ids = HashSet<EventId>()
+    private val proofs = LinkedHashMap<Triple<GroupId, DeviceId, Long>, EquivocationProof>()
 
     override suspend fun <T> transaction(block: suspend EventLog.() -> T): T = mutex.withLock {
         val txn = Txn()
@@ -39,6 +41,7 @@ class InMemoryEventStore : EventStore {
 
     private inner class Txn : EventLog {
         private val inserted = mutableListOf<StoredEvent>()
+        private val insertedProofs = mutableListOf<Triple<GroupId, DeviceId, Long>>()
 
         override suspend fun groupIds(): Set<GroupId> = logs.keys.toSet()
 
@@ -54,6 +57,19 @@ class InMemoryEventStore : EventStore {
         override suspend fun allEvents(groupId: GroupId): List<StoredEvent> =
             logs[groupId].orEmpty().values.flatMap { it.values }
 
+        override suspend fun eventsOfTypes(groupId: GroupId, types: Set<Int>): List<StoredEvent> =
+            allEvents(groupId).filter { it.type in types }
+
+        override suspend fun insertProof(proof: EquivocationProof) {
+            val key = Triple(proof.groupId, proof.author, proof.seq)
+            if (key !in proofs) {
+                proofs[key] = proof
+                insertedProofs += key
+            }
+        }
+
+        override suspend fun proofs(groupId: GroupId): List<EquivocationProof> = proofs.values.filter { it.groupId == groupId }
+
         override suspend fun maxHlc(): Hlc? =
             logs.values.flatMap { g -> g.values.flatMap { it.values } }.maxOfOrNull { it.hlc }
 
@@ -67,6 +83,7 @@ class InMemoryEventStore : EventStore {
         }
 
         fun rollback() {
+            insertedProofs.forEach(proofs::remove)
             for (e in inserted.asReversed()) {
                 val group = logs.getValue(e.groupId)
                 val log = group.getValue(e.author)

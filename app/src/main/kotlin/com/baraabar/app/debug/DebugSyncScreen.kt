@@ -18,20 +18,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,7 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -59,8 +62,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
- * Developer screen for checking BLE sync on real phones (Phase 3). The real
- * screens replace it in Phase 5; its numbers feed the Phase 6 measurements.
+ * Developer screen for checking BLE sync and QR joining on real phones
+ * (Phases 3–4). The real screens replace it in Phase 5; its numbers feed the
+ * Phase 6 measurements.
  */
 @Composable
 fun DebugSyncScreen(vm: DebugSyncViewModel) {
@@ -113,10 +117,45 @@ fun DebugSyncScreen(vm: DebugSyncViewModel) {
             }
             item { EngineCard(state, vm) }
             item { CreateGroupCard(enabled = state.busy == null, onCreate = vm::createGroup) }
+            item { JoinCard(state, vm) }
             items(state.groups, key = { it.summary.groupId.hex }) { group -> GroupCard(group, state.busy == null, vm) }
             item { NearbyCard(state) }
             item { LogCard(state) }
         }
+    }
+
+    state.invite?.let { ticket ->
+        val clipboard = LocalClipboardManager.current
+        AlertDialog(
+            onDismissRequest = vm::hideInvite,
+            title = { Text(if (ticket.invite.member == null) "Invite a new member" else "Invite this member's phone") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QrImage(ticket.text, "Invite QR code. Scan it with the joining phone.")
+                    Text("Scan with the joining phone, then keep both phones close with sync on. Works once, until ${clock(ticket.expiresAtMs)}.")
+                    Text(
+                        "Anyone who sees this code can join, so show it only to the person joining.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    SelectionContainer { Text(ticket.text, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
+                }
+            },
+            confirmButton = { TextButton(onClick = vm::hideInvite) { Text("Done") } },
+            dismissButton = { TextButton(onClick = { clipboard.setText(AnnotatedString(ticket.text)) }) { Text("Copy text") } },
+        )
+    }
+    state.confirmation?.let { c ->
+        AlertDialog(
+            onDismissRequest = vm::dismissConfirmation,
+            text = { Text(c.question) },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.dismissConfirmation()
+                    c.action()
+                }) { Text(c.confirmLabel) }
+            },
+            dismissButton = { TextButton(onClick = vm::dismissConfirmation) { Text("Cancel") } },
+        )
     }
 }
 
@@ -199,14 +238,6 @@ private fun EngineCard(state: DebugUiState, vm: DebugSyncViewModel) = Section("S
         enabled = true,
         onChange = vm::setEngine,
     )
-    SwitchRow(
-        label = "Offer all my groups (test join)",
-        detail = "Until QR invites exist (Phase 4), this is how a new phone gets a group. Turn it on here, on the phone " +
-            "that has the group: every nearby Baraabar phone will receive all your groups. Turn it off afterwards.",
-        checked = state.offerAllGroups,
-        enabled = true,
-        onChange = vm::setOfferAllGroups,
-    )
     Button(onClick = vm::syncNow, enabled = state.coordinator.running) { Text("Sync now") }
     val radio = state.radio
     Text(
@@ -238,6 +269,42 @@ private fun CreateGroupCard(enabled: Boolean, onCreate: (String, String) -> Unit
 }
 
 @Composable
+private fun JoinCard(state: DebugUiState, vm: DebugSyncViewModel) = Section("Join a group") {
+    var name by rememberSaveable { mutableStateOf("") }
+    var pasted by rememberSaveable { mutableStateOf("") }
+    var scanning by rememberSaveable { mutableStateOf(false) }
+    Text("Scan the invite on a member's phone. For a new member, enter your name first; an invite for an existing member ignores it.")
+    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+    if (scanning) {
+        QrScanner(onScanned = { text ->
+            scanning = false
+            vm.acceptInvite(text, name)
+        })
+        OutlinedButton(onClick = { scanning = false }) { Text("Stop camera") }
+    } else {
+        Button(onClick = { scanning = true }, enabled = state.busy == null) { Text("Scan invite QR") }
+    }
+    OutlinedTextField(value = pasted, onValueChange = { pasted = it }, label = { Text("Or paste invite text") }, modifier = Modifier.fillMaxWidth())
+    OutlinedButton(
+        onClick = {
+            vm.acceptInvite(pasted, name)
+            pasted = ""
+        },
+        enabled = state.busy == null && pasted.isNotBlank(),
+    ) { Text("Use pasted invite") }
+    state.pendingJoins.forEach { j ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Joining group ${j.invite.groupId.hex.take(8)}… from device ${j.invite.inviter.hex.take(8)}: waiting for that phone",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            TextButton(onClick = { vm.cancelJoin(j.invite.groupId) }) { Text("Cancel") }
+        }
+    }
+}
+
+@Composable
 private fun GroupCard(group: GroupDebug, enabled: Boolean, vm: DebugSyncViewModel) = Section(group.summary.name) {
     val s = group.summary
     Text("${s.memberCount} members · ${s.eventCount} events · ${s.activeExpenseCount} expenses · ${s.currency.code}")
@@ -247,24 +314,44 @@ private fun GroupCard(group: GroupDebug, enabled: Boolean, vm: DebugSyncViewMode
             (group.sync.lastSyncedMs?.let(::clock) ?: "never"),
         style = MaterialTheme.typography.bodySmall,
     )
-    Text("Group ${s.groupId.hex.take(8)}…", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+
+    Text("Group ${s.groupId.hex.take(8)}… · secret epoch ${group.secretEpoch}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+    if (group.myMemberId == null) Text("You're not a member of this group any more. Its history stays readable.")
+    if (group.equivocators.isNotEmpty()) {
+        Text(
+            "Warning: device(s) ${group.equivocators.joinToString { it.hex.take(8) }} signed two different histories. Their later changes are ignored.",
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
 
     HorizontalDivider()
-    Text("Who are you in this group?", style = MaterialTheme.typography.labelLarge)
+    Text("Members", style = MaterialTheme.typography.labelLarge)
+    val isMember = group.myMemberId != null
     group.members.forEach { m ->
-        val selected = m.id == group.myMemberId
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .selectable(selected = selected, enabled = enabled, role = Role.RadioButton) { vm.setMe(s.groupId, m.id) }
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RadioButton(selected = selected, onClick = null, enabled = enabled)
-            Spacer(Modifier.width(8.dp))
-            Text(m.displayName)
+        val phones = group.devices.count { it.member == m.id && it.isActive }
+        val status = buildList {
+            if (m.id == group.myMemberId) add("you")
+            if (!m.isActive) add("left") else add(if (phones == 0) "no phone yet" else "$phones phone(s)")
+        }.joinToString(", ")
+        Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            Text("${m.displayName} ($status)")
+            if (isMember && m.isActive) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.showInvite(s.groupId, m.id) }, enabled = enabled) {
+                        Text(if (phones == 0) "Invite their phone" else "Link another phone")
+                    }
+                    if (m.id != group.myMemberId) OutlinedButton(onClick = { vm.removeMember(group, m) }, enabled = enabled) { Text("Remove") }
+                }
+            }
         }
     }
+    if (!isMember) return@Section
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { vm.showInvite(s.groupId, null) }, enabled = enabled) { Text("Invite new member") }
+        OutlinedButton(onClick = { vm.leaveGroup(group) }, enabled = enabled) { Text("Leave") }
+    }
+    OutlinedButton(onClick = { vm.rotateSecret(s.groupId) }, enabled = enabled) { Text("Rotate group secret") }
 
     var newMember by rememberSaveable(s.groupId.hex) { mutableStateOf("") }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -287,8 +374,8 @@ private fun GroupCard(group: GroupDebug, enabled: Boolean, vm: DebugSyncViewMode
 
     HorizontalDivider()
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { vm.addTestExpenses(group, 1) }, enabled = enabled && group.members.isNotEmpty()) { Text("Add 1 test expense") }
-        OutlinedButton(onClick = { vm.addTestExpenses(group, 100) }, enabled = enabled && group.members.isNotEmpty()) { Text("Add 100") }
+        OutlinedButton(onClick = { vm.addTestExpenses(group, 1) }, enabled = enabled) { Text("Add 1 test expense") }
+        OutlinedButton(onClick = { vm.addTestExpenses(group, 100) }, enabled = enabled) { Text("Add 100") }
     }
 }
 
@@ -302,8 +389,6 @@ private fun NearbyCard(state: DebugUiState) = Section("Nearby phones") {
         val group = p.matchedGroup?.let { names[it] ?: "a group" }
         val why = when {
             group != null -> "shares \"$group\""
-            p.advert.isOpen -> "offering its groups"
-            p.relevant -> "you're offering your groups"
             else -> "no shared group"
         }
         val retry = if (p.consecutiveFailures > 0 && p.nextAttemptAtMs > now) " · ${p.consecutiveFailures} failures, retry in ${(p.nextAttemptAtMs - now + 999) / 1000} s" else ""

@@ -1,8 +1,14 @@
 package com.baraabar.sync
 
+import com.baraabar.crypto.Handshake
+import com.baraabar.domain.event.EventPayload
+import com.baraabar.domain.id.GroupId
+import com.baraabar.sync.log.Decision
+import com.baraabar.sync.protocol.AbortReason
 import com.baraabar.sync.protocol.MessageCodec
 import com.baraabar.sync.protocol.SyncMessage
 import com.baraabar.sync.session.FailureReason
+import com.baraabar.sync.session.SecureLink
 import com.baraabar.sync.session.SyncConfig
 import com.baraabar.sync.session.SyncOutcome
 import com.baraabar.sync.store.EventIngestor
@@ -12,8 +18,8 @@ import com.baraabar.sync.testing.LinkFaults
 import com.baraabar.sync.testing.SimIds
 import com.baraabar.sync.testing.SimPhone
 import com.baraabar.sync.testing.SimTime
+import com.baraabar.sync.testing.runBoth
 import com.baraabar.sync.testing.syncPair
-import com.baraabar.domain.event.EventPayload
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -23,34 +29,37 @@ import org.junit.jupiter.api.Test
 
 class SyncSessionTest {
     private val time = SimTime()
-    private val group = SimIds.group(1)
     private val alice = SimIds.member(1)
     private val bob = SimIds.member(2)
 
-    private val phoneA = SimPhone("A", SimIds.device(1), time)
-    private val phoneB = SimPhone("B", SimIds.device(2), time)
+    private val phoneA = SimPhone("A", 1, time)
+    private val phoneB = SimPhone("B", 2, time)
+    private val group: GroupId = phoneA.groupId()
 
-    /** A group that both phones already share. */
+    /** A group that both phones already share: B joined by QR as Bob. */
     private suspend fun sharedGroup() {
-        phoneA.createGroup(group, alice)
+        phoneA.createGroup(alice)
         phoneA.addMember(group, bob)
         phoneB.joinFrom(phoneA, group)
-        syncPair(phoneA, phoneB)
     }
 
     @Test
-    fun `a new phone receives the whole group and both end identical`() = runTest {
-        phoneA.createGroup(group, alice)
+    fun `a new phone joins by invite, receives the whole group and both end identical`() = runTest {
+        phoneA.createGroup(alice)
         phoneA.addMember(group, bob)
         phoneA.addExpense(group, SimIds.expense(1), 900, alice, setOf(alice, bob))
-        phoneB.joinFrom(phoneA, group)
+        phoneB.scan(phoneA.invite(group, asMember = bob))
 
-        val (ra, rb) = syncPair(phoneA, phoneB)
+        val (rb, ra) = syncPair(phoneB, phoneA)
         assertTrue(ra.isSuccess && rb.isSuccess, "$ra / $rb")
-        assertEquals(2, ra.eventsSent)
-        assertEquals(2, rb.eventsReceived)
+        assertEquals(group, rb.joinedGroup)
+        // genesis, Bob, the expense, and the DeviceLinked the inviter wrote for B
+        assertEquals(4, ra.eventsSent)
+        assertEquals(4, rb.eventsReceived)
         assertEquals(phoneA.state(group), phoneB.state(group))
-        assertEquals(phoneB.device, ra.peer)
+        assertEquals(phoneB.device, ra.peer, "identity comes from the handshake")
+        assertEquals(phoneA.device, rb.peer)
+        assertEquals(bob, phoneB.state(group)!!.memberOf(phoneB.device)!!.id)
     }
 
     @Test
@@ -79,8 +88,8 @@ class SyncSessionTest {
 
     @Test
     fun `phones with no group in common complete without exchanging events`() = runTest {
-        phoneA.createGroup(group, alice)
-        phoneB.createGroup(SimIds.group(2), bob)
+        phoneA.createGroup(alice)
+        phoneB.createGroup(bob)
         val (ra, rb) = syncPair(phoneA, phoneB)
         assertTrue(ra.isSuccess && rb.isSuccess)
         assertTrue(ra.groups.isEmpty())
@@ -93,11 +102,9 @@ class SyncSessionTest {
         repeat(300) { phoneA.addExpense(group, SimIds.expense(it), 100L + it, alice, setOf(alice, bob)) }
         val config = SyncConfig(maxBatchBytes = 2_000)
         val pair = InMemoryLinkPair(LinkFaults(maxMessageBytes = 2_200))
-        val ra = async { phoneA.session(config).run(pair.a) }
-        val rb = async { phoneB.session(config).run(pair.b) }
-        val resultA = ra.await()
+        val (resultA, resultB) = runBoth(phoneA.session(config), pair.a, phoneB.session(config), pair.b)
         assertTrue(resultA.isSuccess, "${resultA.outcome}")
-        assertTrue(rb.await().isSuccess)
+        assertTrue(resultB.isSuccess)
         assertEquals(300, resultA.eventsSent)
         assertTrue(resultA.messagesSent > 20, "expected many batches, got ${resultA.messagesSent} messages")
         assertEquals(phoneA.state(group), phoneB.state(group))
@@ -109,7 +116,7 @@ class SyncSessionTest {
         repeat(200) { phoneA.addExpense(group, SimIds.expense(it), 100L + it, alice, setOf(alice, bob)) }
         val config = SyncConfig(maxBatchEvents = 10)
 
-        val (first, firstB) = syncPair(phoneA, phoneB, LinkFaults(dropAfterMessages = 12), config)
+        val (first, firstB) = syncPair(phoneA, phoneB, LinkFaults(dropAfterMessages = 16), config)
         assertEquals(FailureReason.DISCONNECTED, (first.outcome as SyncOutcome.Failed).reason)
         assertFalse(firstB.isSuccess)
         val storedAfterDrop = firstB.eventsReceived
@@ -125,38 +132,56 @@ class SyncSessionTest {
 
     @Test
     fun `a silent peer times out`() = runTest {
-        phoneA.createGroup(group, alice)
+        phoneA.createGroup(alice)
         val pair = InMemoryLinkPair()
-        val result = phoneA.session(SyncConfig(receiveTimeoutMs = 5_000)).run(pair.a)
+        val result = phoneA.session(SyncConfig(receiveTimeoutMs = 5_000)).run(pair.a, initiator = true)
         assertEquals(FailureReason.TIMEOUT, (result.outcome as SyncOutcome.Failed).reason)
     }
 
     @Test
     fun `a peer speaking a different protocol version is refused`() = runTest {
-        phoneA.createGroup(group, alice)
+        phoneA.createGroup(alice)
         val pair = InMemoryLinkPair()
-        val session = async { phoneA.session().run(pair.a) }
-        pair.b.send(MessageCodec.encode(SyncMessage.Hello(99, SimIds.device(7), listOf(group))))
+        val session = async { phoneA.session().run(pair.a, initiator = true) }
+        // A correct handshake by another device, then a Hello with a future version.
+        val hs = Handshake.Responder(phoneB.signer)
+        pair.b.send(hs.respond(pair.b.receive()))
+        val peer = SecureLink(pair.b, hs.finish(pair.b.receive()))
+        peer.send(MessageCodec.encode(SyncMessage.Hello(99, emptyList())))
         val result = session.await()
         assertEquals(FailureReason.UNSUPPORTED_VERSION, (result.outcome as SyncOutcome.Failed).reason)
-        MessageCodec.decode(pair.b.receive()) // our Hello
-        assertEquals(SyncMessage.Abort(com.baraabar.sync.protocol.AbortReason.UNSUPPORTED_VERSION), MessageCodec.decode(pair.b.receive()))
+        MessageCodec.decode(peer.receive()) // A's Hello
+        assertEquals(SyncMessage.Abort(AbortReason.UNSUPPORTED_VERSION), MessageCodec.decode(peer.receive()))
     }
 
     @Test
-    fun `a peer sending nonsense is a protocol error`() = runTest {
-        phoneA.createGroup(group, alice)
+    fun `nonsense instead of a handshake fails the handshake`() = runTest {
+        phoneA.createGroup(alice)
         val pair = InMemoryLinkPair()
-        val session = async { phoneA.session().run(pair.a) }
+        val session = async { phoneA.session().run(pair.a, initiator = false) }
         pair.b.send(byteArrayOf(0x55, 0x55, 0x55))
-        assertEquals(FailureReason.PROTOCOL_ERROR, (session.await().outcome as SyncOutcome.Failed).reason)
+        assertEquals(FailureReason.HANDSHAKE_FAILED, (session.await().outcome as SyncOutcome.Failed).reason)
+    }
+
+    @Test
+    fun `unencrypted messages after the handshake are a protocol error`() = runTest {
+        phoneA.createGroup(alice)
+        val pair = InMemoryLinkPair()
+        val session = async { phoneA.session().run(pair.a, initiator = true) }
+        val hs = Handshake.Responder(phoneB.signer)
+        pair.b.send(hs.respond(pair.b.receive()))
+        hs.finish(pair.b.receive())
+        pair.b.send(MessageCodec.encode(SyncMessage.Hello(2, emptyList()))) // plaintext
+        val outcome = session.await().outcome as SyncOutcome.Failed
+        assertEquals(FailureReason.PROTOCOL_ERROR, outcome.reason)
+        assertTrue(outcome.detail.contains("authentication"), outcome.detail)
     }
 
     @Test
     fun `connecting to ourselves is detected`() = runTest {
-        phoneA.createGroup(group, alice)
+        phoneA.createGroup(alice)
         val pair = InMemoryLinkPair()
-        val (r1, r2) = com.baraabar.sync.testing.runBoth(phoneA.session(), pair.a, phoneA.session(), pair.b)
+        val (r1, r2) = runBoth(phoneA.session(), pair.a, phoneA.session(), pair.b)
         assertEquals(FailureReason.SELF_CONNECTION, (r1.outcome as SyncOutcome.Failed).reason)
         assertFalse(r2.isSuccess)
     }
@@ -176,46 +201,68 @@ class SyncSessionTest {
         assertFalse(record.hasConflict, "A had seen B's version, so this is a normal edit")
     }
 
+    /** A third member device whose key both phones know, for building forks. */
+    private suspend fun rogueMember(): EventFactory {
+        val rogue = EventFactory(group, seed = 66, wall = time.nowMs + 60_000)
+        phoneA.writer.append(group) { Decision.Append(EventPayload.MemberAdded(SimIds.member(3), "Rogue", rogue.author, rogue.key), Unit) }
+        syncPair(phoneA, phoneB)
+        return rogue
+    }
+
     @Test
-    fun `an equivocating author is marked stuck instead of looping`() = runTest {
+    fun `an equivocating author is marked stuck, both phones keep proof, and their states agree`() = runTest {
         sharedGroup()
-        // A rogue third device sends one history to A and a conflicting one to B.
-        val rogue = SimIds.device(66)
-        val toA = EventFactory(group, rogue).next(EventPayload.GroupRenamed("Version A"))
-        val toB = EventFactory(group, rogue).next(EventPayload.GroupRenamed("Version B"))
+        val rogue = rogueMember()
+        // The rogue device sends one history to A and a conflicting one to B.
+        val toA = rogue.custom(1, null, EventPayload.GroupRenamed("Version A"))
+        val toB = rogue.custom(1, null, EventPayload.GroupRenamed("Version B"))
         EventIngestor.ingest(phoneA.store, group, listOf(toA.bytes))
         EventIngestor.ingest(phoneB.store, group, listOf(toB.bytes))
 
         val (ra, rb) = syncPair(phoneA, phoneB)
         assertTrue(ra.isSuccess && rb.isSuccess)
         // Each phone notices from the other's Summary that the heads disagree at seq 1.
-        assertEquals(setOf(rogue), ra.groups.single().divergentAuthors)
-        assertEquals(setOf(rogue), rb.groups.single().divergentAuthors)
-        assertEquals("Version A", phoneA.state(group)!!.name, "neither phone overwrote its history")
-        assertEquals("Version B", phoneB.state(group)!!.name)
+        assertEquals(setOf(rogue.author), ra.groups.single().divergentAuthors)
+        assertEquals(setOf(rogue.author), rb.groups.single().divergentAuthors)
+        // Neither phone overwrote its stored history.
+        assertEquals(toA.event.id, phoneA.store.transaction { eventIdAt(group, rogue.author, 1) })
+        assertEquals(toB.event.id, phoneB.store.transaction { eventIdAt(group, rogue.author, 1) })
+        // Each sent its version, so each now holds a verifiable pair.
+        assertEquals(1, ra.groups.single().proofsReceived)
+        assertEquals(1, rb.groups.single().proofsReceived)
+        assertEquals(rogue.author, phoneA.store.transaction { proofs(group) }.single().author)
+        // With the proof, both leave out the rogue's events from the fork on, so they agree.
+        val stateA = phoneA.state(group)!!
+        assertEquals(stateA, phoneB.state(group))
+        assertEquals("Trip", stateA.name)
+        assertEquals(mapOf(rogue.author to 1L), stateA.forks)
     }
 
     @Test
-    fun `a forked chain that is longer is refused event by event`() = runTest {
+    fun `a forked chain that is longer is refused, and the shorter side still gets proof`() = runTest {
         sharedGroup()
-        val rogue = SimIds.device(66)
-        val forkA = EventFactory(group, rogue).next(EventPayload.GroupRenamed("A1"))
-        val forkB = EventFactory(group, rogue)
-        val b1 = forkB.next(EventPayload.GroupRenamed("B1"))
-        val b2 = forkB.next(EventPayload.GroupRenamed("B2"))
+        val rogue = rogueMember()
+        val forkA = rogue.custom(1, null, EventPayload.GroupRenamed("A1"))
+        val b1 = rogue.custom(1, null, EventPayload.GroupRenamed("B1"))
+        val b2 = rogue.custom(2, b1.event.id, EventPayload.GroupRenamed("B2"))
         EventIngestor.ingest(phoneA.store, group, listOf(forkA.bytes))
         EventIngestor.ingest(phoneB.store, group, listOf(b1.bytes, b2.bytes))
 
         val (ra, rb) = syncPair(phoneA, phoneB)
         assertTrue(ra.isSuccess && rb.isSuccess)
-        // B holds seq 1 and 2, so it can compare A's seq-1 head with its own and
-        // detects the fork. A can't: B's head is at seq 2, which A doesn't have.
-        // B stops sending that author, so A never receives the forked events.
-        // (Phase 4: B hands A the conflicting event as proof.)
-        assertEquals(setOf(rogue), rb.groups.single().divergentAuthors)
+        // B holds seq 1 and 2, so it compares A's seq-1 head with its own and
+        // detects the fork. A can't: B's head is at seq 2, which A doesn't
+        // have. B stops sending that author but hands A its seq-1 version.
+        assertEquals(setOf(rogue.author), rb.groups.single().divergentAuthors)
         assertEquals(0, ra.groups.single().eventsReceived)
-        assertEquals(1L, phoneA.heads(group)[rogue], "A kept its own history")
-        assertEquals(2L, phoneB.heads(group)[rogue], "B kept its own history")
+        assertEquals(1, ra.groups.single().proofsReceived)
+        assertEquals(1L, phoneA.heads(group)[rogue.author], "A kept its own history")
+        assertEquals(2L, phoneB.heads(group)[rogue.author], "B kept its own history")
+
+        // The next session relays A's proof back to B.
+        val (_, rb2) = syncPair(phoneA, phoneB)
+        assertEquals(1, rb2.groups.single().proofsReceived)
+        assertEquals(phoneA.state(group), phoneB.state(group), "both now leave out the rogue's seq 1 and 2")
     }
 
     @Test
@@ -226,6 +273,6 @@ class SyncSessionTest {
         syncPair(phoneA, phoneB)
         val entry = checkNotNull(phoneA.status.entry(group, phoneB.device))
         assertEquals(time.nowMs, entry.syncedAtMs)
-        assertEquals(3L, entry.peerHeads[phoneA.device], "B now holds all three of A's events")
+        assertEquals(4L, entry.peerHeads[phoneA.device], "B holds all four of A's events: genesis, Bob, B's link, the expense")
     }
 }

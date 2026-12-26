@@ -1,10 +1,10 @@
 package com.baraabar.sync.advert
 
+import com.baraabar.crypto.GroupKeys
+import com.baraabar.crypto.Hashes
+import com.baraabar.domain.id.Blob
 import com.baraabar.domain.id.GroupId
 import java.nio.ByteBuffer
-import java.security.MessageDigest
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import kotlin.random.Random
 
 /**
@@ -15,8 +15,8 @@ import kotlin.random.Random
  * rotates every few minutes, so the bytes can't be used to follow a phone for
  * long. (The BLE address rotates on its own as well.)
  *
- * The low 4 bits of [flags] are the advert version; [FLAG_OPEN] marks a phone
- * offering all its groups for debug joining (assumption A28).
+ * The low 4 bits of [flags] are the advert version; the high 4 bits are
+ * reserved and sent as zero.
  */
 data class Advert(val flags: Int, val nonce: Int, val tag: Int) {
     init {
@@ -24,14 +24,12 @@ data class Advert(val flags: Int, val nonce: Int, val tag: Int) {
     }
 
     val version: Int get() = flags and VERSION_MASK
-    val isOpen: Boolean get() = flags and FLAG_OPEN != 0
 
     fun toBytes(): ByteArray = ByteBuffer.allocate(SIZE).put(flags.toByte()).putInt(nonce).putInt(tag).array()
 
     companion object {
         const val SIZE = 9
         const val VERSION = 1
-        const val FLAG_OPEN = 0x80
         private const val VERSION_MASK = 0x0f
 
         /** Null if [bytes] isn't a 9-byte advert. The version isn't checked here; see [AdvertTags.isCompatible]. */
@@ -55,34 +53,40 @@ data class Advert(val flags: Int, val nonce: Int, val tag: Int) {
 }
 
 /**
- * Advert tags: `HMAC-SHA256(advertKey, nonce)`, truncated to 4 bytes.
- *
- * Phase 3 stand-in (assumption A28): the advert key is
- * `SHA-256("baraabar/advert-key/v0" ‖ groupId)`. Group IDs are not secret
- * yet (Phase 3 sends them in the clear in `Hello`), so this only filters out
- * unrelated phones; it doesn't hide anything from an attacker. Phase 4 derives
- * the key from the group secret and its epoch, with no change to the format.
- * Both primitives come from the platform's JCA provider.
+ * A group as discovery sees it: the advert keys of every secret epoch this
+ * phone holds, newest first. A phone advertises with the newest and
+ * recognises peers by any, so a peer that hasn't received a rotated secret
+ * yet is still found (and then gets the new secret in the session).
  */
-object AdvertTags {
-    private val LABEL = "baraabar/advert-key/v0".toByteArray(Charsets.US_ASCII)
-
-    fun keyFor(groupId: GroupId): ByteArray =
-        MessageDigest.getInstance("SHA-256").run {
-            update(LABEL)
-            update(groupId.toBytes())
-            digest()
-        }
-
-    fun tag(key: ByteArray, nonce: Int): Int {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key, "HmacSHA256"))
-        return ByteBuffer.wrap(mac.doFinal(ByteBuffer.allocate(4).putInt(nonce).array())).int
+class AdvertGroup(val groupId: GroupId, val keys: List<ByteArray>) {
+    init {
+        require(keys.isNotEmpty()) { "a group needs at least one advert key" }
     }
 
+    companion object {
+        /** From epoch → secret, as a `GroupKeyring` holds them. */
+        fun of(groupId: GroupId, secrets: Map<Int, Blob>): AdvertGroup =
+            AdvertGroup(
+                groupId,
+                secrets.entries.sortedByDescending { it.key }.map { (epoch, s) -> GroupKeys.advertKey(s.toBytes(), groupId.toBytes(), epoch) },
+            )
+    }
+}
+
+/**
+ * Advert tags: `HMAC-SHA256(advertKey, nonce)`, truncated to 4 bytes. The
+ * advert key is derived from the group secret and its epoch
+ * (`GroupKeys.advertKey`), so only members can tell which group an advert
+ * belongs to, and a removed member stops recognising the group after the
+ * next rotation.
+ */
+object AdvertTags {
+    fun tag(key: ByteArray, nonce: Int): Int =
+        ByteBuffer.wrap(Hashes.hmacSha256(key, ByteBuffer.allocate(4).putInt(nonce).array())).int
+
     /** The group of ours that [advert]'s tag belongs to, if any. A false match only costs a session that finds nothing shared. */
-    fun matchingGroup(advert: Advert, groups: Collection<GroupId>): GroupId? =
-        groups.firstOrNull { tag(keyFor(it), advert.nonce) == advert.tag }
+    fun matchingGroup(advert: Advert, groups: Collection<AdvertGroup>): GroupId? =
+        groups.firstOrNull { g -> g.keys.any { tag(it, advert.nonce) == advert.tag } }?.groupId
 
     fun isCompatible(advert: Advert): Boolean = advert.version == Advert.VERSION
 }
@@ -104,7 +108,7 @@ class AdvertSchedule(
     private var noGroupTag = random.nextInt()
     private var nonceSetAtMs: Long? = null
 
-    fun advertAt(monotonicMs: Long, groups: List<GroupId>, open: Boolean): Advert {
+    fun advertAt(monotonicMs: Long, groups: List<AdvertGroup>): Advert {
         val setAt = nonceSetAtMs
         if (setAt == null || monotonicMs - setAt >= nonceRotationMs || monotonicMs < setAt) {
             if (setAt != null) {
@@ -113,14 +117,13 @@ class AdvertSchedule(
             }
             nonceSetAtMs = monotonicMs
         }
-        val sorted = groups.distinct().sorted()
+        val sorted = groups.distinctBy { it.groupId }.sortedBy { it.groupId }
         val tag = if (sorted.isEmpty()) {
             noGroupTag
         } else {
             val slot = Math.floorMod(monotonicMs / groupCycleMs, sorted.size.toLong()).toInt()
-            AdvertTags.tag(AdvertTags.keyFor(sorted[slot]), nonce)
+            AdvertTags.tag(sorted[slot].keys.first(), nonce)
         }
-        val flags = Advert.VERSION or (if (open) Advert.FLAG_OPEN else 0)
-        return Advert(flags, nonce, tag)
+        return Advert(Advert.VERSION, nonce, tag)
     }
 }

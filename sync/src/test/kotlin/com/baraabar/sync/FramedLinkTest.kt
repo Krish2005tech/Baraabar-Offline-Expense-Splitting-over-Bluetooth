@@ -244,11 +244,10 @@ class FramedLinkTest {
     @ValueSource(ints = [23, 517])
     fun `a full sync of 100 expenses over framed links`(mtu: Int): Unit = runTest {
         val time = SimTime()
-        val a = SimPhone("A", SimIds.device(1), time)
-        val b = SimPhone("B", SimIds.device(2), time)
-        val g = SimIds.group(1)
+        val a = SimPhone("A", 1, time)
+        val b = SimPhone("B", 2, time)
         val (m1, m2) = SimIds.member(1) to SimIds.member(2)
-        a.createGroup(g, m1)
+        val g = a.createGroup(m1)
         a.addMember(g, m2)
         b.joinFrom(a, g)
         repeat(100) { a.addExpense(g, SimIds.expense(it), 1_000L + it, m1, setOf(m1, m2)) }
@@ -257,7 +256,7 @@ class FramedLinkTest {
         val (ra, rb) = runBoth(a.session(), FramedLink(pipes.a), b.session(), FramedLink(pipes.b))
         assertTrue(ra.isSuccess && rb.isSuccess, "${ra.outcome} / ${rb.outcome}")
         assertEquals(a.state(g), b.state(g))
-        assertEquals(101, rb.eventsReceived)
+        assertEquals(100, rb.eventsReceived, "B already holds the group from joining")
         // A real measurement of the protocol's size, not of BLE speed: printed for the phase report.
         println("FRAMING mtu=$mtu events=${rb.eventsReceived} bytesAtoB=${ra.bytesSent} framesAtoB=${pipes.framesAtoB} messagesAtoB=${ra.messagesSent}")
     }

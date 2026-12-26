@@ -53,6 +53,12 @@ class GroupProjectorPropertyTest {
         }
 
         events += authors[0].emit(genesis(creator = members[0]), Hlc(500, 0))
+        // Every other device joins as its own member, so its events count.
+        for (i in 1 until authors.size) {
+            val m = TestIds.member(members.size + 1)
+            members += m
+            events += authors[0].emit(authors[i].joinsAs(m, "Member ${members.size}"), Hlc(500, i))
+        }
         repeat(Arb.int(0..40).bind()) {
             val author = authors[rnd.nextInt(authors.size)]
             val payload: EventPayload = when (rnd.nextInt(10)) {

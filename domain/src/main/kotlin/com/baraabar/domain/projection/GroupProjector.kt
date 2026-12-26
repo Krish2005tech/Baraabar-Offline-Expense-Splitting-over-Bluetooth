@@ -9,6 +9,7 @@ import com.baraabar.domain.expense.ExpenseDetails
 import com.baraabar.domain.expense.ExpenseValidation
 import com.baraabar.domain.expense.ExpenseValidator
 import com.baraabar.domain.expense.SettlementValidator
+import com.baraabar.domain.id.DeviceId
 import com.baraabar.domain.id.EventId
 import com.baraabar.domain.id.ExpenseId
 import com.baraabar.domain.id.MemberId
@@ -28,8 +29,13 @@ import com.baraabar.domain.time.Hlc
  *
  * Merge rules:
  *  - The first `GroupCreated` in order is the genesis; any later ones are rejected.
- *  - Members: the creator, plus every valid `MemberAdded`. Expenses are checked
- *    against this final member set (assumption A11), so validity doesn't depend on order.
+ *  - **Membership** (pass 1): membership events are applied in order, each
+ *    only if its author is an active device at that point; see [Membership].
+ *    Every member and device ever accepted is kept, flagged if removed.
+ *  - **Authorship** (pass 2): any other event counts only if its author is a
+ *    known device and its seq is within the device's cutoff, if it was
+ *    removed or revoked (assumption A32). Expenses are checked against the
+ *    final member set (assumption A11), so validity doesn't depend on order.
  *  - **Concurrent edits:** the later event in [EVENT_ORDER], meaning HLC then
  *    device ID, wins (assumption A5). An edit whose `base` isn't the current
  *    head was concurrent, so it's recorded as an [EditConflict]. Every version is kept.
@@ -48,35 +54,47 @@ object GroupProjector {
         .thenBy { it.seq }
         .thenBy { it.id }
 
-    fun project(events: Collection<Event>): GroupState? {
-        val ordered = events.distinctBy { it.id }.sortedWith(EVENT_ORDER)
+    /**
+     * @param forks devices with an equivocation proof, and the lowest seq at
+     *   which each forked. Their events from that seq on are left out, so
+     *   phones that hold different branches of a forked device's history
+     *   still agree once they hold the proof (design §5). The genesis event is
+     *   never left out: without it there is no group to show.
+     */
+    fun project(events: Collection<Event>, forks: Map<DeviceId, Long> = emptyMap()): GroupState? {
+        val ordered = events.distinctBy { it.id }.sortedWith(EVENT_ORDER).filter { e ->
+            val forkedAt = forks[e.author]
+            forkedAt == null || e.seq < forkedAt || e.payload is EventPayload.GroupCreated
+        }
         val genesisEvent = ordered.firstOrNull { it.payload is EventPayload.GroupCreated } ?: return null
         val genesis = genesisEvent.payload as EventPayload.GroupCreated
         val groupEvents = ordered.filter { it.groupId == genesisEvent.groupId }
 
-        val acceptedMemberAdds = acceptedMemberAdds(genesisEvent, genesis, groupEvents)
-        val memberIds: Set<MemberId> = acceptedMemberAdds.values.map { it.id }.toSet()
-
         val initialName = if (NameRules.isValidGroupName(genesis.name)) genesis.name else "Untitled group"
+        val membership = Membership(genesisEvent, genesis)
+        for (event in groupEvents) if (event.id != genesisEvent.id && event.payload.type.isMembership) membership.apply(event)
+        val memberIds: Set<MemberId> = membership.members.keys.toSet()
+
         val builder = Builder(initialName, memberIds)
         for (event in groupEvents) {
             if (event.id == genesisEvent.id) {
                 builder.record(event, Change.GroupCreated(initialName, genesis.creator))
                 continue
             }
+            if (event.payload.type.isMembership) {
+                builder.record(event, membership.outcomes.getValue(event.id))
+                continue
+            }
+            val authorityProblem = membership.finalAuthorityProblem(event)
+            if (authorityProblem != null) {
+                builder.reject(event, authorityProblem)
+                continue
+            }
             when (val p = event.payload) {
-                is EventPayload.GroupCreated -> builder.reject(event, RejectionReason.DUPLICATE_GROUP_CREATED)
+                is EventPayload.GroupCreated, is EventPayload.MemberAdded, is EventPayload.DeviceLinked,
+                is EventPayload.MemberRemoved, is EventPayload.DeviceRevoked, is EventPayload.SecretRotated,
+                -> error("membership events are handled above")
                 is EventPayload.GroupRenamed -> builder.rename(event, p)
-                is EventPayload.MemberAdded -> {
-                    val member = acceptedMemberAdds[event.id]
-                    if (member != null) {
-                        builder.record(event, Change.MemberAdded(member.id, member.displayName))
-                    } else if (!NameRules.isValidDisplayName(p.displayName)) {
-                        builder.reject(event, RejectionReason.INVALID_NAME)
-                    } else {
-                        builder.reject(event, RejectionReason.DUPLICATE_MEMBER)
-                    }
-                }
                 is EventPayload.ExpenseCreated -> builder.createExpense(event, p)
                 is EventPayload.ExpenseEdited -> builder.editExpense(event, p)
                 is EventPayload.ExpenseDeleted -> builder.deleteExpense(event, p)
@@ -86,7 +104,7 @@ object GroupProjector {
             }
         }
 
-        val members = acceptedMemberAdds.values.sortedBy { it.id }
+        val members = membership.members.values.sortedBy { it.id }
         val expenses = builder.expenses.values.map { it.toRecord() }.sortedWith(
             compareByDescending<ExpenseRecord> { it.current.date }
                 .thenByDescending { it.createdAt }
@@ -108,6 +126,9 @@ object GroupProjector {
             currency = genesis.currency,
             createdBy = genesis.creator,
             members = members,
+            devices = membership.devices.values.sortedBy { it.id },
+            secretEpoch = membership.epoch,
+            secretCommitments = membership.commitments.toMap(),
             expenses = expenses,
             settlements = settlements,
             history = builder.history.asReversed().toList(),
@@ -116,36 +137,102 @@ object GroupProjector {
             simplifiedDebts = DebtSimplifier.simplify(net),
             eventCount = groupEvents.size,
             latestHlc = groupEvents.lastOrNull()?.hlc ?: Hlc.ZERO,
+            forks = forks.toSortedMap(),
         )
     }
 
     /**
-     * Returns the accepted `MemberAdded` events by event ID. The genesis
-     * counts as adding the creator. For each member ID, only the first valid
-     * add in order counts.
+     * Pass 1: who belongs to the group, with which devices and keys.
+     *
+     * Membership events are applied in [EVENT_ORDER]. Each one needs an
+     * author that is an active device at that point (or within its cutoff),
+     * and is otherwise rejected with a reason. Rules (assumption A33): there
+     * are no admins, so any active member's device may add, remove, link,
+     * revoke or rotate. A member removed concurrently with an event they
+     * wrote keeps that event only if it's within the cutoff the remover gave.
      */
-    private fun acceptedMemberAdds(
-        genesisEvent: Event,
-        genesis: EventPayload.GroupCreated,
-        groupEvents: List<Event>,
-    ): Map<EventId, Member> {
-        val result = LinkedHashMap<EventId, Member>()
-        val seen = HashSet<MemberId>()
-        if (NameRules.isValidDisplayName(genesis.creatorName)) {
-            result[genesisEvent.id] = Member(genesis.creator, genesis.creatorName, genesisEvent.author, genesisEvent.hlc)
-        } else {
+    private class Membership(genesisEvent: Event, genesis: EventPayload.GroupCreated) {
+        val members = LinkedHashMap<MemberId, Member>()
+        val devices = LinkedHashMap<DeviceId, DeviceRecord>()
+        val outcomes = HashMap<EventId, Change>()
+        val commitments = linkedMapOf(0 to genesis.secretCommitment)
+        var epoch = 0
+
+        init {
             // A genesis with an invalid creator name still names the creator;
             // fall back to a neutral label so the group stays usable.
-            result[genesisEvent.id] = Member(genesis.creator, "Member", genesisEvent.author, genesisEvent.hlc)
+            val name = if (NameRules.isValidDisplayName(genesis.creatorName)) genesis.creatorName else "Member"
+            members[genesis.creator] = Member(genesis.creator, name, genesisEvent.author, genesisEvent.hlc)
+            devices[genesisEvent.author] = DeviceRecord(genesisEvent.author, genesis.creator, genesis.creatorKey, genesisEvent.author)
         }
-        seen += genesis.creator
-        for (event in groupEvents) {
-            val p = event.payload as? EventPayload.MemberAdded ?: continue
-            if (!NameRules.isValidDisplayName(p.displayName)) continue
-            if (!seen.add(p.member)) continue
-            result[event.id] = Member(p.member, p.displayName, event.author, event.hlc)
+
+        /** Why [event]'s author may not write at this point, or null if it may. */
+        private fun authorityProblem(event: Event): RejectionReason? {
+            val device = devices[event.author] ?: return RejectionReason.UNKNOWN_AUTHOR
+            val cutoff = device.cutoff
+            return if (cutoff != null && event.seq > cutoff) RejectionReason.AUTHOR_REMOVED else null
         }
-        return result
+
+        /** The same check against the final membership, for non-membership events (pass 2). */
+        fun finalAuthorityProblem(event: Event): RejectionReason? = authorityProblem(event)
+
+        fun apply(event: Event) {
+            val outcome = authorityProblem(event)?.let { Change.Rejected(it) } ?: when (val p = event.payload) {
+                is EventPayload.GroupCreated -> Change.Rejected(RejectionReason.DUPLICATE_GROUP_CREATED)
+                is EventPayload.MemberAdded -> add(event, p)
+                is EventPayload.DeviceLinked -> link(event, p)
+                is EventPayload.MemberRemoved -> remove(event, p)
+                is EventPayload.DeviceRevoked -> revoke(p)
+                is EventPayload.SecretRotated -> rotate(p)
+                else -> error("not a membership event: ${p.type}")
+            }
+            outcomes[event.id] = outcome
+        }
+
+        private fun add(event: Event, p: EventPayload.MemberAdded): Change {
+            if (!NameRules.isValidDisplayName(p.displayName)) return Change.Rejected(RejectionReason.INVALID_NAME)
+            val existing = members[p.member]
+            if (existing != null && existing.isActive) return Change.Rejected(RejectionReason.DUPLICATE_MEMBER)
+            if (p.device != null && p.device in devices) return Change.Rejected(RejectionReason.DEVICE_IN_USE)
+            members[p.member] = existing?.copy(displayName = p.displayName, isActive = true)
+                ?: Member(p.member, p.displayName, event.author, event.hlc)
+            if (p.device != null) devices[p.device] = DeviceRecord(p.device, p.member, p.deviceKey!!, event.author)
+            return Change.MemberAdded(p.member, p.displayName, rejoined = existing != null)
+        }
+
+        private fun link(event: Event, p: EventPayload.DeviceLinked): Change {
+            val member = members[p.member] ?: return Change.Rejected(RejectionReason.UNKNOWN_MEMBER)
+            if (!member.isActive) return Change.Rejected(RejectionReason.MEMBER_INACTIVE)
+            if (p.device in devices) return Change.Rejected(RejectionReason.DEVICE_IN_USE)
+            devices[p.device] = DeviceRecord(p.device, p.member, p.deviceKey, event.author)
+            return Change.DeviceLinked(p.member, p.device)
+        }
+
+        private fun remove(event: Event, p: EventPayload.MemberRemoved): Change {
+            val member = members[p.member] ?: return Change.Rejected(RejectionReason.UNKNOWN_MEMBER)
+            if (!member.isActive) return Change.Rejected(RejectionReason.MEMBER_INACTIVE)
+            if (p.cutoffs.keys.any { devices[it]?.member != p.member }) return Change.Rejected(RejectionReason.BAD_CUTOFFS)
+            members[p.member] = member.copy(isActive = false)
+            for (d in devices.values.toList()) {
+                if (d.member == p.member && d.isActive) devices[d.id] = d.copy(cutoff = p.cutoffs[d.id] ?: 0L)
+            }
+            val left = devices[event.author]?.member == p.member
+            return Change.MemberRemoved(p.member, member.displayName, left)
+        }
+
+        private fun revoke(p: EventPayload.DeviceRevoked): Change {
+            val d = devices[p.device] ?: return Change.Rejected(RejectionReason.UNKNOWN_DEVICE)
+            if (!d.isActive) return Change.Rejected(RejectionReason.UNKNOWN_DEVICE)
+            devices[p.device] = d.copy(cutoff = p.cutoff)
+            return Change.DeviceRevoked(d.member, p.device)
+        }
+
+        private fun rotate(p: EventPayload.SecretRotated): Change {
+            if (p.epoch != epoch + 1) return Change.Rejected(RejectionReason.STALE_EPOCH)
+            epoch = p.epoch
+            commitments[p.epoch] = p.commitment
+            return Change.SecretRotated(p.epoch)
+        }
     }
 
     private class ExpenseBuilder(

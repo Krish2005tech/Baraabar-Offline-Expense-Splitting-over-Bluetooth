@@ -40,26 +40,75 @@ class EventEntity(
     val storedAtMs: Long,
 )
 
-/** This phone's identity. There's exactly one row, with slot = 0. */
-@Entity(tableName = "local_device")
-class LocalDeviceEntity(
-    @PrimaryKey
-    @ColumnInfo(name = "slot")
-    val slot: Int = 0,
-    @ColumnInfo(name = "device_id")
-    val deviceId: String,
-    @ColumnInfo(name = "created_at_ms")
-    val createdAtMs: Long,
+/**
+ * One group secret epoch, encrypted by a Keystore key (`SecretWrapper`). The
+ * plain secret never reaches the database.
+ */
+@Entity(tableName = "group_secrets", primaryKeys = ["group_id", "epoch"])
+class GroupSecretEntity(
+    @ColumnInfo(name = "group_id")
+    val groupId: String,
+    @ColumnInfo(name = "epoch")
+    val epoch: Int,
+    @ColumnInfo(name = "wrapped", typeAffinity = ColumnInfo.BLOB)
+    val wrapped: ByteArray,
 )
 
-/** Which member of each group is the person using this phone. */
-@Entity(tableName = "local_membership")
-class LocalMembershipEntity(
+/** An invite this phone showed. Single-use; [used] flips once, atomically, in `useInvite`. */
+@Entity(tableName = "issued_invites")
+class IssuedInviteEntity(
+    @PrimaryKey
+    @ColumnInfo(name = "invite_id")
+    val inviteId: String,
+    @ColumnInfo(name = "group_id")
+    val groupId: String,
+    @ColumnInfo(name = "epoch")
+    val epoch: Int,
+    @ColumnInfo(name = "inviter")
+    val inviter: String,
+    @ColumnInfo(name = "member_id")
+    val memberId: String?,
+    @ColumnInfo(name = "wrapped_secret", typeAffinity = ColumnInfo.BLOB)
+    val wrappedSecret: ByteArray,
+    @ColumnInfo(name = "expires_at_ms")
+    val expiresAtMs: Long,
+    @ColumnInfo(name = "used")
+    val used: Boolean,
+)
+
+/** An invite this phone scanned; the join completes in a session with the inviter. */
+@Entity(tableName = "pending_joins")
+class PendingJoinEntity(
     @PrimaryKey
     @ColumnInfo(name = "group_id")
     val groupId: String,
+    @ColumnInfo(name = "epoch")
+    val epoch: Int,
+    @ColumnInfo(name = "inviter")
+    val inviter: String,
+    @ColumnInfo(name = "invite_id")
+    val inviteId: String,
     @ColumnInfo(name = "member_id")
-    val memberId: String,
+    val memberId: String?,
+    @ColumnInfo(name = "wrapped_secret", typeAffinity = ColumnInfo.BLOB)
+    val wrappedSecret: ByteArray,
+    @ColumnInfo(name = "display_name")
+    val displayName: String,
+)
+
+/** Two signed events by one author at one seq: proof of equivocation, kept and relayed. */
+@Entity(tableName = "equivocation_proofs", primaryKeys = ["group_id", "author", "seq"])
+class ProofEntity(
+    @ColumnInfo(name = "group_id")
+    val groupId: String,
+    @ColumnInfo(name = "author")
+    val author: String,
+    @ColumnInfo(name = "seq")
+    val seq: Long,
+    @ColumnInfo(name = "first", typeAffinity = ColumnInfo.BLOB)
+    val first: ByteArray,
+    @ColumnInfo(name = "second", typeAffinity = ColumnInfo.BLOB)
+    val second: ByteArray,
 )
 
 /** When we last completed a sync of a group with a peer device. Local only, never synced. */
@@ -91,3 +140,6 @@ data class HlcRow(val wallMs: Long, val counter: Int)
 
 /** Result row for [EventDao.heads]. */
 data class HeadRow(val author: String, val seq: Long, val eventId: String)
+
+/** Result row for [EventDao.observeForks]: where a device was first proven to fork. */
+data class ForkRow(val groupId: String, val author: String, val seq: Long)

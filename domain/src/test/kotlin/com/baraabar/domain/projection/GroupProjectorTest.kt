@@ -153,9 +153,10 @@ class GroupProjectorTest {
         val a = TestAuthor(TestIds.device(1), group, startWallMs = 1_000)
         val b = TestAuthor(TestIds.device(2), group, startWallMs = 1_000)
         val g = a.emit(genesis(), Hlc(1_000, 0))
+        val addBob = a.emit(b.joinsAs(BOB, "Bob"), Hlc(1_500, 0))
         val expense = b.emit(EventPayload.ExpenseCreated(e1, details(100, mapOf(ALICE to 100L), SplitSpec.Equal(setOf(ALICE, DAVE)))), Hlc(2_000, 0))
         val addDave = a.emit(EventPayload.MemberAdded(DAVE, "Dave"), Hlc(3_000, 0))
-        val state = GroupProjector.project(listOf(g, expense, addDave))!!
+        val state = GroupProjector.project(listOf(g, addBob, expense, addDave))!!
         assertNotNull(state.expense(e1))
         assertEquals(-50L, state.netBalances[DAVE])
     }
@@ -165,7 +166,7 @@ class GroupProjectorTest {
         val a = TestAuthor(TestIds.device(1), group)
         val b = TestAuthor(TestIds.device(2), group)
         val g = a.emit(genesis(), Hlc(1_000, 0))
-        val add = a.emit(EventPayload.MemberAdded(BOB, "Bob"), Hlc(1_001, 0))
+        val add = a.emit(b.joinsAs(BOB, "Bob"), Hlc(1_001, 0))
         val created = a.emit(EventPayload.ExpenseCreated(e1, details(100, mapOf(ALICE to 100L), SplitSpec.Equal(setOf(ALICE, BOB)))), Hlc(2_000, 0))
         val editByB = b.emit(EventPayload.ExpenseEdited(e1, created.id, details(300, mapOf(ALICE to 300L), SplitSpec.Equal(setOf(ALICE, BOB)))), Hlc(4_000, 0))
         val editByA = a.emit(EventPayload.ExpenseEdited(e1, created.id, details(200, mapOf(ALICE to 200L), SplitSpec.Equal(setOf(ALICE, BOB)))), Hlc(3_000, 0))
@@ -182,10 +183,11 @@ class GroupProjectorTest {
         val a = TestAuthor(TestIds.device(1), group)
         val b = TestAuthor(TestIds.device(2), group)
         val g = a.emit(genesis(), Hlc(1_000, 0))
+        val addB = a.emit(b.joinsAs(BOB, "Bob"), Hlc(1_500, 0))
         val created = a.emit(EventPayload.ExpenseCreated(e1, details(100, mapOf(ALICE to 100L), SplitSpec.Equal(setOf(ALICE)))), Hlc(2_000, 0))
         val fromA = a.emit(EventPayload.ExpenseEdited(e1, created.id, details(111, mapOf(ALICE to 111L), SplitSpec.Equal(setOf(ALICE)))), Hlc(5_000, 0))
         val fromB = b.emit(EventPayload.ExpenseEdited(e1, created.id, details(222, mapOf(ALICE to 222L), SplitSpec.Equal(setOf(ALICE)))), Hlc(5_000, 0))
-        val state = GroupProjector.project(listOf(g, created, fromB, fromA))!!
+        val state = GroupProjector.project(listOf(g, addB, created, fromB, fromA))!!
         assertEquals(222L, state.expense(e1)!!.current.amountMinor, "device 2 > device 1, so B's edit is applied last")
     }
 

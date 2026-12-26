@@ -4,6 +4,7 @@ import com.baraabar.domain.id.DeviceId
 import com.baraabar.domain.id.GroupId
 import com.baraabar.sync.advert.Advert
 import com.baraabar.sync.advert.AdvertSchedule
+import com.baraabar.sync.advert.AdvertGroup
 import com.baraabar.sync.advert.AdvertTags
 import com.baraabar.sync.session.FailureReason
 import com.baraabar.sync.session.SyncOutcome
@@ -102,8 +103,8 @@ data class CoordinatorState(
  * the app and over `InMemoryNetwork` in the simulations.
  *
  * Rules (design §6):
- *  - A peer is relevant if its advert tag matches one of our groups, or if
- *    either side offers all groups (debug joining, A28).
+ *  - A peer is relevant if its advert tag matches one of our groups. A phone
+ *    joining with an invite advertises and matches the invite's group too.
  *  - The expected central connects at once; the other phone waits
  *    [CoordinatorConfig.fallbackConnectMs] plus jitter, then connects anyway.
  *  - After a success, a peer is left alone for [CoordinatorConfig.resyncAfterMs].
@@ -115,8 +116,9 @@ data class CoordinatorState(
  */
 class SyncCoordinator(
     private val transport: Transport,
-    private val sessions: suspend (offerAllGroups: Boolean) -> SyncSession,
-    private val groups: suspend () -> Collection<GroupId>,
+    private val sessions: suspend () -> SyncSession,
+    /** Groups to advertise and recognise, with their advert keys; see [AdvertGroup]. */
+    private val groups: suspend () -> List<AdvertGroup>,
     private val monotonicMs: () -> Long,
     private val wallMs: () -> Long,
     private val random: Random = Random.Default,
@@ -124,9 +126,6 @@ class SyncCoordinator(
 ) {
     private val _state = MutableStateFlow(CoordinatorState())
     val state: StateFlow<CoordinatorState> = _state.asStateFlow()
-
-    /** Debug joining (A28): offer every group we hold to any peer. */
-    val offerAllGroups = MutableStateFlow(false)
 
     private val schedule = AdvertSchedule(random)
     private val backoff = Backoff(random = random)
@@ -151,7 +150,7 @@ class SyncCoordinator(
     private val lastSyncByDevice = HashMap<DeviceId, Long>()
     private val active = LinkedHashMap<Long, ActiveSession>()
     private val log = ArrayDeque<SessionLogEntry>()
-    private var myGroups: List<GroupId> = emptyList()
+    private var myGroups: List<AdvertGroup> = emptyList()
     private var myAdvert: Advert? = null
     private var advertiseError: String? = null
     private var syncNowUntil = Long.MIN_VALUE
@@ -219,9 +218,8 @@ class SyncCoordinator(
 
     private suspend fun tick(scope: CoroutineScope) {
         val now = monotonicMs()
-        val groupList = groups().sorted()
-        val open = offerAllGroups.value
-        val advert = schedule.advertAt(now, groupList, open)
+        val groupList = groups()
+        val advert = schedule.advertAt(now, groupList)
         if (advert != myAdvert) {
             val error = try {
                 transport.advertise(advert)
@@ -249,7 +247,7 @@ class SyncCoordinator(
             if (free <= 0) {
                 emptyList()
             } else {
-                peers.values.filter { it.inRange && it.id() !in busy && shouldConnect(it, now, open) }
+                peers.values.filter { it.inRange && it.id() !in busy && shouldConnect(it, now) }
                     .take(free)
                     .map { p ->
                         p.urgent = false
@@ -262,8 +260,8 @@ class SyncCoordinator(
     }
 
     /** Must hold [lock]. */
-    private fun shouldConnect(p: PeerInfo, now: Long, open: Boolean): Boolean {
-        if (p.isSelf || !isRelevant(p.handle.advert, open)) return false
+    private fun shouldConnect(p: PeerInfo, now: Long): Boolean {
+        if (p.isSelf || !isRelevant(p.handle.advert)) return false
         if (p.urgent) return true
         if (now < p.nextAttemptMs) return false
         val lastSuccess = listOfNotNull(p.lastSuccessMs, p.device?.let { lastSyncByDevice[it] }).maxOrNull()
@@ -273,8 +271,8 @@ class SyncCoordinator(
     }
 
     /** Must hold [lock]. */
-    private fun isRelevant(advert: Advert, open: Boolean): Boolean =
-        AdvertTags.isCompatible(advert) && (open || advert.isOpen || AdvertTags.matchingGroup(advert, myGroups) != null)
+    private fun isRelevant(advert: Advert): Boolean =
+        AdvertTags.isCompatible(advert) && AdvertTags.matchingGroup(advert, myGroups) != null
 
     /** Must hold [lock]. */
     private fun register(direction: Direction, handleId: String?): Long {
@@ -295,7 +293,7 @@ class SyncCoordinator(
                 throw LinkClosedException("connect timed out after ${config.connectTimeoutMs} ms")
             }
             description = link.description
-            result = sessions(offerAllGroups.value).run(link)
+            result = sessions().run(link, initiator = true)
         } catch (e: LinkClosedException) {
             connectError = e.message ?: "connect failed"
         } catch (e: CancellationException) {
@@ -318,7 +316,7 @@ class SyncCoordinator(
         var result: SyncResult? = null
         var error: String? = null
         try {
-            result = sessions(offerAllGroups.value).run(link)
+            result = sessions().run(link, initiator = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -362,7 +360,6 @@ class SyncCoordinator(
 
     private suspend fun publish(running: Boolean = true) {
         val snapshot = lock.withLock {
-            val open = offerAllGroups.value
             CoordinatorState(
                 running = running,
                 myAdvert = myAdvert,
@@ -372,7 +369,7 @@ class SyncCoordinator(
                         handleId = p.id(),
                         advert = p.handle.advert,
                         matchedGroup = AdvertTags.matchingGroup(p.handle.advert, myGroups),
-                        relevant = !p.isSelf && isRelevant(p.handle.advert, open),
+                        relevant = !p.isSelf && isRelevant(p.handle.advert),
                         device = p.device,
                         consecutiveFailures = p.failures,
                         nextAttemptAtMs = p.nextAttemptMs,

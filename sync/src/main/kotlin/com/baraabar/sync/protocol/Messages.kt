@@ -5,27 +5,49 @@ import com.baraabar.domain.id.GroupId
 import com.baraabar.sync.store.Head
 
 /**
- * Messages of sync protocol version [SyncMessage.PROTOCOL_VERSION].
- *
- * Phase 2 runs these in plaintext with self-declared identities. Phase 4 adds a
- * mutually authenticated, encrypted handshake beneath them, and replaces the
- * plaintext group list in [Hello] with keyed tokens that reveal nothing to
- * non-members.
+ * Messages of sync protocol version [SyncMessage.PROTOCOL_VERSION]. They're
+ * sent only after the handshake, encrypted by `SecureLink`, so the peer's
+ * identity is already proven and nothing here is visible to a listener.
  */
 sealed interface SyncMessage {
 
     /**
-     * First message from each side.
+     * First message from each side after the handshake.
      *
-     * @property offersAllGroups debug joining only (assumption A28): this side
-     *   will sync all its groups with the peer, not just the shared ones.
+     * @property groupTokens one keyed token per group and secret epoch this
+     *   side holds (`GroupKeys.groupToken`). Only a holder of the same secret
+     *   can recognise one, and tokens differ in every session.
+     * @property join set when this side is joining with an invite from the peer.
      */
-    data class Hello(
+    class Hello(
         val protocolVersion: Int,
-        val device: DeviceId,
-        val groups: List<GroupId>,
-        val offersAllGroups: Boolean = false,
-    ) : SyncMessage
+        val groupTokens: List<ByteArray>,
+        val join: JoinRequest? = null,
+    ) : SyncMessage {
+        override fun equals(other: Any?) = other is Hello && other.protocolVersion == protocolVersion &&
+            other.groupTokens.map { it.toList() } == groupTokens.map { it.toList() } && other.join == join
+
+        override fun hashCode() = protocolVersion
+        override fun toString() = "Hello(v=$protocolVersion, tokens=${groupTokens.size}, join=${join != null})"
+    }
+
+    /**
+     * @property mac `GroupKeys.joinMac`: proves the joiner holds the invite's
+     *   secret, bound to this session and the invite.
+     */
+    class JoinRequest(val inviteId: ByteArray, val mac: ByteArray, val displayName: String) {
+        override fun equals(other: Any?) = other is JoinRequest && other.inviteId.contentEquals(inviteId) &&
+            other.mac.contentEquals(mac) && other.displayName == displayName
+
+        override fun hashCode() = displayName.hashCode()
+    }
+
+    /**
+     * The groups this side is willing to sync with this peer: groups whose
+     * tokens matched and where the peer is an active member device, plus a
+     * group being joined. Both sides sync the intersection.
+     */
+    data class Accept(val groups: List<GroupId>) : SyncMessage
 
     /**
      * The highest contiguous seq this side holds per author, for one group,
@@ -45,6 +67,31 @@ sealed interface SyncMessage {
     }
 
     /**
+     * Signed events that conflict with others at the same author and seq:
+     * equivocation proofs we hold, and our versions of forked heads. The
+     * receiver keeps any pair it can verify.
+     */
+    class Evidence(val groupId: GroupId, val events: List<ByteArray>) : SyncMessage {
+        override fun equals(other: Any?) = other is Evidence && other.groupId == groupId &&
+            other.events.map { it.toList() } == events.map { it.toList() }
+
+        override fun hashCode() = groupId.hashCode()
+        override fun toString() = "Evidence(group=$groupId, count=${events.size})"
+    }
+
+    /**
+     * A group secret for [epoch], sent only to an active member device. The
+     * receiver keeps it only if it matches the commitment in its log.
+     */
+    class Secret(val groupId: GroupId, val epoch: Int, val secret: ByteArray) : SyncMessage {
+        override fun equals(other: Any?) = other is Secret && other.groupId == groupId && other.epoch == epoch &&
+            other.secret.contentEquals(secret)
+
+        override fun hashCode() = 31 * groupId.hashCode() + epoch
+        override fun toString() = "Secret(group=$groupId, epoch=$epoch)"
+    }
+
+    /**
      * The receiver's heads after storing batch [batchNo]. The sender continues
      * from these, which is also how an interrupted transfer resumes.
      */
@@ -60,7 +107,8 @@ sealed interface SyncMessage {
     data class Abort(val reason: AbortReason) : SyncMessage
 
     companion object {
-        const val PROTOCOL_VERSION = 1
+        /** 2: authenticated and encrypted (Phase 4). 1 was the plaintext protocol of Phases 2–3. */
+        const val PROTOCOL_VERSION = 2
     }
 }
 

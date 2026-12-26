@@ -136,3 +136,48 @@ value class EventId(val hex: String) : Comparable<EventId> {
         fun fromBytes(bytes: ByteArray): EventId = EventId(Hex.encode(bytes))
     }
 }
+
+/**
+ * Opaque bytes carried in events (public keys, nonces, commitments), as
+ * lowercase hex so that payloads compare by content.
+ */
+@JvmInline
+value class Blob(val hex: String) {
+    init {
+        require(hex.length % 2 == 0 && hex.all { it in '0'..'9' || it in 'a'..'f' }) { "Invalid Blob" }
+    }
+
+    val size: Int get() = hex.length / 2
+    fun toBytes(): ByteArray = Hex.decode(hex)
+    override fun toString(): String = if (hex.length <= 16) hex else hex.take(16) + "…"
+
+    companion object {
+        fun of(bytes: ByteArray): Blob = Blob(Hex.encode(bytes))
+    }
+}
+
+/**
+ * How identifiers are bound to keys (design §2):
+ *  - a device ID is the first 16 bytes of SHA-256 of its public key, so a
+ *    device can't claim an ID it doesn't hold the key for;
+ *  - a group ID is derived from the creator's public key and a random nonce,
+ *    so nobody else can write a valid `GroupCreated` for that group.
+ */
+object KeyIds {
+    private val DEVICE = "baraabar/device-id/v1".toByteArray(Charsets.US_ASCII)
+    private val GROUP = "baraabar/group-id/v1".toByteArray(Charsets.US_ASCII)
+
+    fun deviceId(publicKey: ByteArray): DeviceId = DeviceId.fromBytes(sha256(DEVICE, publicKey).copyOf(SHORT_ID_BYTES))
+
+    fun groupId(creatorKey: ByteArray, nonce: ByteArray): GroupId =
+        GroupId.fromBytes(sha256(GROUP, creatorKey, nonce).copyOf(SHORT_ID_BYTES))
+
+    /** A device ID as four groups of eight hex digits, for people to compare by eye. */
+    fun fingerprint(device: DeviceId): String = device.hex.chunked(8).joinToString(" ")
+
+    private fun sha256(vararg parts: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").run {
+            parts.forEach(::update)
+            digest()
+        }
+}

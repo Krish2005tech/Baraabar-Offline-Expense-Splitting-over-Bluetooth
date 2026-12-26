@@ -16,6 +16,20 @@ sealed interface CommandError {
     data object ExpenseNotFound : CommandError
     data object MemberNotFound : CommandError
 
+    /** This device isn't an active device of the group: it never joined, left, or was removed. */
+    data object NotAMember : CommandError
+    data object AlreadyMember : CommandError
+
+    /** To remove yourself, leave the group instead. */
+    data object UseLeaveInstead : CommandError
+
+    /**
+     * The member's balance isn't zero. Their balance stays in the group either
+     * way; the screen shows this warning and can repeat the command to confirm.
+     */
+    data class BalanceNotSettled(val balanceMinor: Long) : CommandError
+    data class InvalidInvite(val reason: String) : CommandError
+
     /** Restore the expense before editing it (assumption A20). */
     data object ExpenseIsDeleted : CommandError
     data object AlreadyDeleted : CommandError

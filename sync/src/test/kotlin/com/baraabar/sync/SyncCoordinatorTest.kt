@@ -1,16 +1,17 @@
 package com.baraabar.sync
 
 import com.baraabar.sync.advert.Advert
+import com.baraabar.sync.advert.AdvertGroup
 import com.baraabar.sync.advert.AdvertTags
 import com.baraabar.sync.coordinator.CoordinatorConfig
 import com.baraabar.sync.coordinator.Direction
 import com.baraabar.sync.coordinator.SyncCoordinator
-import com.baraabar.sync.session.SyncConfig
 import com.baraabar.sync.testing.InMemoryNetwork
 import com.baraabar.sync.testing.LinkFaults
 import com.baraabar.sync.testing.SimIds
 import com.baraabar.sync.testing.SimPhone
 import com.baraabar.sync.testing.SimTime
+import com.baraabar.sync.testing.TestKeys
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -18,7 +19,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -26,30 +26,31 @@ import kotlin.random.Random
 
 /**
  * The background engine over the in-memory network, in virtual time: who
- * connects, how often, backoff, cooldown, "Sync now" and debug joining.
+ * connects, how often, backoff, cooldown, "Sync now" and joining by invite.
  */
 class SyncCoordinatorTest {
-    private val group = SimIds.group(1)
+    /** Created by node A (seed 1). */
+    private val group = TestKeys.group(creatorSeed = 1)
     private val m1 = SimIds.member(1)
     private val m2 = SimIds.member(2)
     private val network = InMemoryNetwork()
     private val time = SimTime()
 
     private inner class Node(val name: String, n: Int, scope: TestScope, seed: Int = n) {
-        val phone = SimPhone(name, SimIds.device(n), time)
+        val phone = SimPhone(name, n, time)
         var sessionFactoryCalls = 0
         var failNextSessionFactory = false
         val coordinator = SyncCoordinator(
             transport = network.transport(name),
-            sessions = { offer ->
+            sessions = {
                 sessionFactoryCalls++
                 if (failNextSessionFactory) {
                     failNextSessionFactory = false
                     error("simulated bug")
                 }
-                phone.session(SyncConfig(offerAllGroups = offer))
+                phone.session()
             },
-            groups = { phone.store.transaction { groupIds() } },
+            groups = { phone.advertGroups() },
             monotonicMs = { scope.testScheduler.currentTime },
             wallMs = { scope.testScheduler.currentTime },
             random = Random(seed),
@@ -66,7 +67,7 @@ class SyncCoordinatorTest {
     private fun TestScope.nodes(vararg names: String) = names.mapIndexed { i, n -> Node(n, i + 1, this) }
 
     private suspend fun SimPhone.setUpGroup() {
-        createGroup(group, m1)
+        check(createGroup(m1) == group)
         addMember(group, m2)
     }
 
@@ -97,7 +98,7 @@ class SyncCoordinatorTest {
     fun `phones with no shared group never connect`() = runTest {
         val (a, b) = nodes("A", "B")
         a.phone.setUpGroup()
-        b.phone.createGroup(SimIds.group(2), m2)
+        b.phone.createGroup(m2)
         a.start(this); b.start(this)
         network.setInRange("A", "B", true)
         delay(30_000)
@@ -107,27 +108,30 @@ class SyncCoordinatorTest {
     }
 
     @Test
-    fun `debug joining - a new phone receives a group when the phone holding it offers`() = runTest {
+    fun `a phone that scanned an invite finds the inviter and joins`() = runTest {
         val (a, b) = nodes("A", "B")
         a.phone.setUpGroup()
-        a.coordinator.offerAllGroups.value = true
+        a.phone.addExpense(group, SimIds.expense(1), 500, m1, setOf(m1, m2))
+        b.phone.scan(a.phone.invite(group, asMember = m2), "Bea")
         a.start(this); b.start(this)
         network.setInRange("A", "B", true)
         delay(10_000)
-        assertNotEquals(null, b.phone.state(group))
         assertEquals(a.phone.state(group), b.phone.state(group))
+        assertEquals(m2, b.phone.state(group)!!.memberOf(b.phone.device)!!.id)
+        assertTrue(b.phone.keyring.pendingJoins().isEmpty(), "the join completed")
+        assertEquals(setOf(group), b.phone.keyring.secrets().keys)
         a.stop(); b.stop()
     }
 
     @Test
-    fun `debug joining - offering on the new phone shares nothing it doesn't have`() = runTest {
+    fun `a phone holding nothing for our group is not even connected to`() = runTest {
         val (a, b) = nodes("A", "B")
         a.phone.setUpGroup()
-        b.coordinator.offerAllGroups.value = true
         a.start(this); b.start(this)
         network.setInRange("A", "B", true)
-        delay(10_000)
-        assertEquals(null, b.phone.state(group), "offering means sharing my groups, not taking others")
+        delay(30_000)
+        assertEquals(0, sessionsBetween("A", "B"))
+        assertEquals(null, b.phone.state(group))
         a.stop(); b.stop()
     }
 
@@ -160,7 +164,8 @@ class SyncCoordinatorTest {
         a.phone.setUpGroup()
         // B is a phone that advertises our group, but every link to it drops at once.
         val b = network.transport("B")
-        b.advertise(Advert(Advert.VERSION, 42, AdvertTags.tag(AdvertTags.keyFor(group), 42)))
+        val key = AdvertGroup.of(group, a.phone.keyring.secrets().getValue(group)).keys.first()
+        b.advertise(Advert(Advert.VERSION, 42, AdvertTags.tag(key, 42)))
         network.faults = { _, _ -> LinkFaults(dropAfterMessages = 0) }
         a.start(this)
         network.setInRange("A", "B", true)
@@ -253,7 +258,7 @@ class SyncCoordinatorTest {
         val a = Node("A", 1, this)
         a.phone.setUpGroup()
         val twin = SyncCoordinator(
-            network.transport("A-twin"), { a.phone.session() }, { a.phone.store.transaction { groupIds() } },
+            network.transport("A-twin"), { a.phone.session() }, { a.phone.advertGroups() },
             { testScheduler.currentTime }, { testScheduler.currentTime }, Random(9),
         )
         a.start(this)

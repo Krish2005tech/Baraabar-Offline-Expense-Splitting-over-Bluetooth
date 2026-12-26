@@ -6,21 +6,25 @@ import com.baraabar.sync.protocol.MessageCodec
 import com.baraabar.sync.protocol.ProtocolException
 import com.baraabar.sync.protocol.SyncMessage
 import com.baraabar.sync.store.Head
-import com.baraabar.sync.testing.SimIds
+import com.baraabar.sync.testing.TestKeys
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 
 class MessageCodecTest {
-    private val g = SimIds.group(1)
-    private val d1 = SimIds.device(1)
-    private val d2 = SimIds.device(2)
+    private val g = TestKeys.group(1)
+    private val d1 = TestKeys.device(1)
+    private val d2 = TestKeys.device(2)
 
     @Test
     fun `every message round-trips`() {
         val messages = listOf(
-            SyncMessage.Hello(1, d1, listOf(g, SimIds.group(2))),
-            SyncMessage.Hello(1, d1, emptyList()),
+            SyncMessage.Hello(2, listOf(ByteArray(16) { 1 }, ByteArray(16) { 2 })),
+            SyncMessage.Hello(2, emptyList(), SyncMessage.JoinRequest(ByteArray(16) { 3 }, ByteArray(32) { 4 }, "Bea")),
+            SyncMessage.Accept(listOf(g, TestKeys.group(2))),
+            SyncMessage.Accept(emptyList()),
+            SyncMessage.Evidence(g, listOf(byteArrayOf(5, 6), byteArrayOf(7))),
+            SyncMessage.Secret(g, 3, ByteArray(32) { 8 }),
             SyncMessage.Summary(g, mapOf(d1 to Head(5, EventId("ab".repeat(32))), d2 to Head(1, EventId("cd".repeat(32))))),
             SyncMessage.Summary(g, emptyMap()),
             SyncMessage.Events(g, 3, listOf(byteArrayOf(1, 2, 3), byteArrayOf(), byteArrayOf(9))),

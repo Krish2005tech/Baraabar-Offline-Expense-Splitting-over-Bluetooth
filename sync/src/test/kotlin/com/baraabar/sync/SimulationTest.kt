@@ -12,6 +12,7 @@ import com.baraabar.sync.testing.LinkFaults
 import com.baraabar.sync.testing.SimIds
 import com.baraabar.sync.testing.SimPhone
 import com.baraabar.sync.testing.SimTime
+import com.baraabar.sync.testing.TestKeys
 import com.baraabar.sync.testing.runBoth
 import com.baraabar.sync.testing.syncPair
 import com.baraabar.sync.transport.LinkClosedException
@@ -22,6 +23,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import kotlin.time.Duration.Companion.minutes
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -34,14 +36,15 @@ import kotlin.random.Random
  * expense is lost or counted twice; and events reach a phone through another.
  */
 class SimulationTest {
-    private val group = SimIds.group(1)
+    /** Every test's group is created by the phone with seed 1. */
+    private val group = TestKeys.group(creatorSeed = 1)
 
     @Test
     fun `A reaches C only through B`() = runTest {
         val time = SimTime()
-        val (a, b, c) = (1..3).map { SimPhone("P$it", SimIds.device(it), time) }
+        val (a, b, c) = (1..3).map { SimPhone("P$it", it, time) }
         val members = (1..3).map { SimIds.member(it) }
-        a.createGroup(group, members[0])
+        a.createGroup(members[0])
         members.drop(1).forEach { a.addMember(group, it) }
         b.joinFrom(a, group)
         c.joinFrom(a, group)
@@ -74,15 +77,17 @@ class SimulationTest {
         val time = SimTime()
         val n = 3 + rnd.nextInt(2)
         val clockErrors = listOf(0L, -3_600_000L, 7_200_000L, 86_400_000L, -86_400_000L)
-        val phones = (1..n).map { SimPhone("P$it", SimIds.device(it), time, clockOffsetMs = clockErrors.random(rnd)) }
+        val phones = (1..n).map { SimPhone("P$it", it, time, clockOffsetMs = clockErrors.random(rnd)) }
         val members = (1..n).map { SimIds.member(it) }
         val links = (0 until n - 1).map { phones[it] to phones[it + 1] }
         val writes = IntArray(n)
 
-        phones[0].createGroup(group, members[0])
+        phones[0].createGroup(members[0])
         members.drop(1).forEach { phones[0].addMember(group, it) }
         writes[0] += n
+        // Each phone joins by QR as one of the members; the inviter writes a DeviceLinked for each.
         phones.drop(1).forEach { it.joinFrom(phones[0], group) }
+        writes[0] += n - 1
 
         var expenseCounter = 0
         val config = SyncConfig(maxBatchEvents = 4)
@@ -152,10 +157,10 @@ class SimulationTest {
         // A guard for the test above: two phones edit the same expense while
         // apart, and the merge flags it identically on both.
         val time = SimTime()
-        val a = SimPhone("A", SimIds.device(1), time)
-        val b = SimPhone("B", SimIds.device(2), time, clockOffsetMs = -86_400_000L) // B's clock is a day slow
+        val a = SimPhone("A", 1, time)
+        val b = SimPhone("B", 2, time, clockOffsetMs = -86_400_000L) // B's clock is a day slow
         val m = listOf(SimIds.member(1), SimIds.member(2))
-        a.createGroup(group, m[0]); a.addMember(group, m[1])
+        a.createGroup(m[0]); a.addMember(group, m[1])
         b.joinFrom(a, group)
         a.addExpense(group, SimIds.expense(1), 1000, m[0], m.toSet())
         syncPair(a, b)
@@ -177,28 +182,39 @@ class SimulationTest {
     }
 
     @Test
-    fun `5,000 events from 20 members sync to a new phone`() = runTest {
+    fun `5,000 events from 20 members sync to a new phone`() = runTest(timeout = 5.minutes) {
         val time = SimTime()
-        val a = SimPhone("A", SimIds.device(1), time)
-        val b = SimPhone("B", SimIds.device(2), time)
+        val a = SimPhone("A", 1, time)
+        val b = SimPhone("B", 2, time)
         val members: List<MemberId> = (1..20).map { SimIds.member(it) }
-        a.createGroup(group, members[0])
+        a.createGroup(members[0])
         members.drop(1).forEach { a.addMember(group, it) }
         b.joinFrom(a, group)
 
         // Bulk-build 5,000 expense events from 20 authors, ingested directly,
         // because writing them one by one through the writer re-projects the group each time.
-        val authors = (100 until 120).map { EventFactory(group, SimIds.device(it), wall = 2_000) }
+        // Each author is a device linked to one member; their clocks run after the links,
+        // as a real device's would after it learned of its own introduction.
+        val authors = (100 until 120).map { EventFactory(group, seed = it, wall = time.nowMs + 60_000) }
+        authors.forEachIndexed { i, author ->
+            a.writer.append(group) { com.baraabar.sync.log.Decision.Append(EventPayload.DeviceLinked(members[i], author.author, author.key), Unit) }
+        }
+        val started = System.nanoTime()
         val events = (0 until 5_000).map { i ->
             authors[i % authors.size].next(
                 EventPayload.ExpenseCreated(SimIds.expense(i), SimPhone.expense(100L + i, members[i % 20], members.toSet())),
             )
         }
+        val signed = System.nanoTime()
         EventIngestor.ingest(a.store, group, events.map { it.bytes })
+        val ingested = System.nanoTime()
 
         val (ra, rb) = syncPair(a, b)
+        val synced = System.nanoTime()
+        // Real JVM time on the build machine, not phone figures (those are Phase 6).
+        println("PERF-5000 sign=${(signed - started) / 1_000_000} ms ingest=${(ingested - signed) / 1_000_000} ms sync=${(synced - ingested) / 1_000_000} ms")
         assertTrue(ra.isSuccess && rb.isSuccess)
-        assertEquals(5_000 + 19, rb.eventsReceived, "5,000 expenses plus the 19 MemberAdded events B lacked")
+        assertEquals(5_000 + 20, rb.eventsReceived, "5,000 expenses plus the 20 DeviceLinked events B lacked")
         assertEquals(a.state(group), b.state(group))
         val avgMessageBytes = ra.bytesSent / ra.messagesSent
         assertTrue(avgMessageBytes < SyncConfig().maxBatchBytes, "average message $avgMessageBytes bytes")
@@ -207,9 +223,9 @@ class SimulationTest {
     @Test
     fun `two sessions at once on the same phone stay consistent`() = runTest {
         val time = SimTime()
-        val (hub, x, y) = (1..3).map { SimPhone("P$it", SimIds.device(it), time) }
+        val (hub, x, y) = (1..3).map { SimPhone("P$it", it, time) }
         val m = (1..3).map { SimIds.member(it) }
-        hub.createGroup(group, m[0]); m.drop(1).forEach { hub.addMember(group, it) }
+        hub.createGroup(m[0]); m.drop(1).forEach { hub.addMember(group, it) }
         x.joinFrom(hub, group); y.joinFrom(hub, group)
         repeat(30) { x.addExpense(group, SimIds.expense(it), 100L + it, m[1], m.toSet()) }
         repeat(30) { y.addExpense(group, SimIds.expense(100 + it), 200L + it, m[2], m.toSet()) }
@@ -221,15 +237,15 @@ class SimulationTest {
 
         assertEquals(hub.state(group), x.state(group))
         assertEquals(hub.state(group), y.state(group))
-        assertEquals(3 + 60, hub.store.count(group))
+        assertEquals(3 + 2 + 60, hub.store.count(group), "genesis, 2 members, 2 device links, 60 expenses")
     }
 
     @Test
     fun `in-memory network delivers links only between phones in range`() = runTest {
         val time = SimTime()
-        val a = SimPhone("A", SimIds.device(1), time)
-        val b = SimPhone("B", SimIds.device(2), time)
-        a.createGroup(group, SimIds.member(1))
+        val a = SimPhone("A", 1, time)
+        val b = SimPhone("B", 2, time)
+        a.createGroup(SimIds.member(1))
         b.joinFrom(a, group)
         a.addExpense(group, SimIds.expense(1), 100, SimIds.member(1), setOf(SimIds.member(1)))
 
@@ -261,10 +277,8 @@ class SimulationTest {
     @Test
     fun `currency and group metadata survive relay`() = runTest {
         val time = SimTime()
-        val (a, b, c) = (1..3).map { SimPhone("P$it", SimIds.device(it), time) }
-        a.writer.append(group) {
-            com.baraabar.sync.log.Decision.Append(EventPayload.GroupCreated("Tokyo", CurrencySpec.of("JPY"), SimIds.member(1), "Aiko"), Unit)
-        }
+        val (a, b, c) = (1..3).map { SimPhone("P$it", it, time) }
+        a.createGroup(SimIds.member(1), "Tokyo", currency = CurrencySpec.of("JPY"))
         b.joinFrom(a, group); c.joinFrom(b, group)
         syncPair(a, b); syncPair(b, c)
         assertEquals("JPY", c.state(group)!!.currency.code)

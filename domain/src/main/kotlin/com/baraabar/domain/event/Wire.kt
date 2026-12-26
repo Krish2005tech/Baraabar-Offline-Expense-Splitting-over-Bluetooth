@@ -17,6 +17,13 @@ import kotlinx.serialization.protobuf.ProtoNumber
 
 internal val EMPTY_BYTES = ByteArray(0)
 
+/** What is stored and sent: the encoded [WireBody] and the author's signature over it. */
+@Serializable
+internal class WireSigned(
+    @ProtoNumber(1) val body: ByteArray,
+    @ProtoNumber(2) val signature: ByteArray,
+)
+
 @Serializable
 internal class WireBody(
     @ProtoNumber(1) val version: Int,
@@ -55,6 +62,9 @@ internal class WireGroupCreated(
     @ProtoNumber(3) val fractionDigits: Int,
     @ProtoNumber(4) val creator: ByteArray,
     @ProtoNumber(5) val creatorName: String,
+    @ProtoNumber(6) val creatorKey: ByteArray,
+    @ProtoNumber(7) val groupNonce: ByteArray,
+    @ProtoNumber(8) val secretCommitment: ByteArray,
 )
 
 @Serializable
@@ -66,6 +76,33 @@ internal class WireGroupRenamed(
 internal class WireMemberAdded(
     @ProtoNumber(1) val member: ByteArray,
     @ProtoNumber(2) val displayName: String,
+    @ProtoNumber(3) val device: ByteArray = EMPTY_BYTES,
+    @ProtoNumber(4) val deviceKey: ByteArray = EMPTY_BYTES,
+)
+
+@Serializable
+internal class WireDeviceLinked(
+    @ProtoNumber(1) val member: ByteArray,
+    @ProtoNumber(2) val device: ByteArray,
+    @ProtoNumber(3) val deviceKey: ByteArray,
+)
+
+@Serializable
+internal class WireDeviceSeq(
+    @ProtoNumber(1) val device: ByteArray,
+    @ProtoNumber(2) val seq: Long,
+)
+
+@Serializable
+internal class WireMemberRemoved(
+    @ProtoNumber(1) val member: ByteArray,
+    @ProtoNumber(2) val cutoffs: List<WireDeviceSeq> = emptyList(),
+)
+
+@Serializable
+internal class WireSecretRotated(
+    @ProtoNumber(1) val epoch: Int,
+    @ProtoNumber(2) val commitment: ByteArray,
 )
 
 @Serializable

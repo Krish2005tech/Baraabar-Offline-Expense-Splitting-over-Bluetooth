@@ -47,12 +47,15 @@ room {
 
 dependencies {
     api(project(":domain"))
+    api(project(":sync"))
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit4)
+    // Shared EventStore contract, simulated phones and in-memory links from :sync.
+    testImplementation(testFixtures(project(":sync")))
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
     testImplementation(libs.kotlinx.coroutines.test)

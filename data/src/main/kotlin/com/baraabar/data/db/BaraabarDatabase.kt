@@ -11,13 +11,20 @@ import androidx.room.RoomDatabase
  * stays at version 1 (assumption A16); after that, every change gets a migration.
  */
 @Database(
-    entities = [EventEntity::class, LocalDeviceEntity::class, LocalMembershipEntity::class],
+    entities = [
+        EventEntity::class,
+        LocalDeviceEntity::class,
+        LocalMembershipEntity::class,
+        PeerSyncEntity::class,
+        PeerHeadEntity::class,
+    ],
     version = 1,
     exportSchema = true,
 )
 abstract class BaraabarDatabase : RoomDatabase() {
     abstract fun events(): EventDao
     abstract fun local(): LocalDao
+    abstract fun syncStatus(): SyncStatusDao
 
     companion object {
         const val FILE_NAME = "baraabar.db"

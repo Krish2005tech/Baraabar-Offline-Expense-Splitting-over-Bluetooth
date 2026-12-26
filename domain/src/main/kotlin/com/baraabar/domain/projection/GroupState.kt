@@ -62,20 +62,38 @@ data class ExpenseVersion(
 
 data class ExpenseRecord(
     val id: ExpenseId,
+    /** The winning version: the last one in the total order (assumption A5). */
     val current: ExpenseDetails,
     /** Each participant's share of [current]. */
     val owed: Map<MemberId, Long>,
-    val isDeleted: Boolean,
     /** The version event an edit or delete should name as its base. */
     val headEventId: EventId,
-    /** The delete event that a restore must name as its base, while deleted. */
-    val deleteEventId: EventId?,
-    /** Oldest first. */
+    /**
+     * Delete events not yet undone by a restore. The expense is deleted while
+     * any remain. A concurrent edit can't clear them; only an explicit restore
+     * naming one of them can (assumption A22).
+     */
+    val activeDeleteEventIds: List<EventId>,
+    /** Oldest first, including versions that lost a conflict. */
     val versions: List<ExpenseVersion>,
+    /** Concurrent edits, each with the version that won. */
+    val conflicts: List<EditConflict>,
 ) {
+    val isDeleted: Boolean get() = activeDeleteEventIds.isNotEmpty()
+
+    /** The delete a restore command should name: the latest one that's still active. */
+    val deleteEventId: EventId? get() = activeDeleteEventIds.lastOrNull()
+    val hasConflict: Boolean get() = conflicts.isNotEmpty()
     val createdBy: DeviceId get() = versions.first().author
     val createdAt: Hlc get() = versions.first().hlc
 }
+
+/**
+ * Two edits of the same version were made without either device seeing the
+ * other. [winner] is later in the total order (HLC, then device ID). [loser]
+ * stays in [ExpenseRecord.versions] and the history.
+ */
+data class EditConflict(val winner: EventId, val loser: EventId)
 
 data class SettlementRecord(
     val id: SettlementId,
@@ -99,8 +117,26 @@ sealed interface Change {
     data class GroupRenamed(val from: String, val to: String) : Change
     data class MemberAdded(val member: MemberId, val displayName: String) : Change
     data class ExpenseAdded(val expenseId: ExpenseId, val details: ExpenseDetails) : Change
-    data class ExpenseEdited(val expenseId: ExpenseId, val before: ExpenseDetails, val after: ExpenseDetails) : Change
-    data class ExpenseDeleted(val expenseId: ExpenseId, val details: ExpenseDetails) : Change
+    /**
+     * @property replacedConcurrentEdit set when this edit beat a concurrent
+     *   edit (shown as a conflict); holds the losing version's event
+     * @property whileDeleted the edit was made concurrently with a delete. It's
+     *   kept as a version, but the expense stays deleted until restored.
+     */
+    data class ExpenseEdited(
+        val expenseId: ExpenseId,
+        val before: ExpenseDetails,
+        val after: ExpenseDetails,
+        val replacedConcurrentEdit: EventId? = null,
+        val whileDeleted: Boolean = false,
+    ) : Change
+
+    /** @property concurrentEdit the person deleting hadn't seen the latest edit. The delete still wins. */
+    data class ExpenseDeleted(
+        val expenseId: ExpenseId,
+        val details: ExpenseDetails,
+        val concurrentEdit: Boolean = false,
+    ) : Change
     data class ExpenseRestored(val expenseId: ExpenseId, val details: ExpenseDetails) : Change
     data class SettlementRecorded(val settlementId: SettlementId, val settlement: Settlement) : Change
     data class SettlementDeleted(val settlementId: SettlementId, val settlement: Settlement) : Change

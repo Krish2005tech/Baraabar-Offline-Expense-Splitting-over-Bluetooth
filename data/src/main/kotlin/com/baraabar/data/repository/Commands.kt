@@ -1,6 +1,5 @@
 package com.baraabar.data.repository
 
-import com.baraabar.domain.event.EventPayload
 import com.baraabar.domain.expense.ExpenseError
 import com.baraabar.domain.expense.SettlementError
 
@@ -16,17 +15,11 @@ sealed interface CommandError {
     data object InvalidName : CommandError
     data object ExpenseNotFound : CommandError
 
-    /** Restore the expense before editing it. */
+    /** Restore the expense before editing it (assumption A20). */
     data object ExpenseIsDeleted : CommandError
     data object AlreadyDeleted : CommandError
     data object NotDeleted : CommandError
     data object SettlementNotFound : CommandError
     data class InvalidExpense(val errors: List<ExpenseError>) : CommandError
     data class InvalidSettlement(val errors: List<SettlementError>) : CommandError
-}
-
-/** What a command decides after looking at the current state. */
-sealed interface Decision<out T> {
-    data class Append<T>(val payload: EventPayload, val result: T) : Decision<T>
-    data class Reject(val error: CommandError) : Decision<Nothing>
 }

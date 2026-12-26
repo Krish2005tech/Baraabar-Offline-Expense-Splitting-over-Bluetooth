@@ -5,24 +5,20 @@ import com.baraabar.data.db.BaraabarDatabase
 import com.baraabar.data.db.LocalDeviceEntity
 import com.baraabar.domain.id.DeviceId
 import com.baraabar.domain.id.IdGenerator
+import com.baraabar.sync.log.LocalDevice
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** This phone's identity as an event author. */
-interface DeviceIdentity {
-    suspend fun deviceId(): DeviceId
-}
-
 /**
- * Phase 1 identity: 16 random bytes created on first use and stored in Room
- * (assumption A17). Phase 4 replaces this with an ID derived from the
- * Android Keystore public key, behind the same interface.
+ * Phase 1–3 identity: 16 random bytes created on first use and stored in Room
+ * (assumption A17). Phase 4 replaces it with an ID derived from the Android
+ * Keystore public key, behind the same [LocalDevice] interface.
  */
 class StoredDeviceIdentity(
     private val db: BaraabarDatabase,
     private val ids: IdGenerator,
     private val wallClock: () -> Long,
-) : DeviceIdentity {
+) : LocalDevice {
     private val mutex = Mutex()
 
     @Volatile

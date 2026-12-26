@@ -1,53 +1,41 @@
 package com.baraabar.data.db
 
-import com.baraabar.domain.event.DecodeResult
-import com.baraabar.domain.event.EncodedEvent
-import com.baraabar.domain.event.Event
-import com.baraabar.domain.event.EventCodec
+import com.baraabar.domain.id.DeviceId
+import com.baraabar.domain.id.EventId
+import com.baraabar.domain.id.GroupId
+import com.baraabar.domain.time.Hlc
+import com.baraabar.sync.store.StoredEvent
 
-/** The events read back from storage, and how many rows failed the integrity check. */
-data class DecodedEvents(val events: List<Event>, val corruptRows: Int)
-
-/** Converts between [EncodedEvent] and [EventEntity], checking integrity on the way back. */
+/** Maps between Room rows and the sync layer's [StoredEvent]. */
 object StoredEvents {
 
-    fun toEntity(encoded: EncodedEvent, storedAtMs: Long): EventEntity {
-        val e = encoded.event
-        return EventEntity(
-            eventId = e.id.hex,
-            groupId = e.groupId.hex,
-            author = e.author.hex,
-            seq = e.seq,
-            hlcWallMs = e.hlc.wallMs,
-            hlcCounter = e.hlc.counter,
-            type = e.payload.type.code,
-            body = encoded.bytes,
-            storedAtMs = storedAtMs,
-        )
-    }
+    fun toEntity(event: StoredEvent, storedAtMs: Long) = EventEntity(
+        eventId = event.id.hex,
+        groupId = event.groupId.hex,
+        author = event.author.hex,
+        seq = event.seq,
+        hlcWallMs = event.hlc.wallMs,
+        hlcCounter = event.hlc.counter,
+        type = event.type,
+        body = event.bytes,
+        storedAtMs = storedAtMs,
+    )
 
     /**
-     * Decodes stored rows. A row is used only if its body decodes, hashes to
-     * its event ID, and agrees with its indexed columns. Otherwise it's left
-     * out and counted, never trusted: storage corruption or tampering then
-     * shows up instead of silently changing balances.
+     * Converts a row back. It throws only if the row's ID columns aren't valid
+     * hex; the bytes themselves are checked later by `StoredEventDecoder`.
      */
-    fun decode(rows: List<EventEntity>): DecodedEvents {
-        val events = ArrayList<Event>(rows.size)
-        var corrupt = 0
-        for (row in rows) {
-            val event = (EventCodec.decode(row.body) as? DecodeResult.Ok)?.event
-            if (event != null && matches(row, event)) events += event else corrupt++
-        }
-        return DecodedEvents(events, corrupt)
-    }
+    fun fromEntity(row: EventEntity) = StoredEvent(
+        id = EventId(row.eventId),
+        groupId = GroupId(row.groupId),
+        author = DeviceId(row.author),
+        seq = row.seq,
+        hlc = Hlc(row.hlcWallMs, row.hlcCounter),
+        type = row.type,
+        bytes = row.body,
+    )
 
-    private fun matches(row: EventEntity, event: Event): Boolean =
-        event.id.hex == row.eventId &&
-            event.groupId.hex == row.groupId &&
-            event.author.hex == row.author &&
-            event.seq == row.seq &&
-            event.hlc.wallMs == row.hlcWallMs &&
-            event.hlc.counter == row.hlcCounter &&
-            event.payload.type.code == row.type
+    /** Rows whose ID columns are themselves corrupt are dropped here and counted by the caller. */
+    fun fromEntities(rows: List<EventEntity>): List<StoredEvent> =
+        rows.mapNotNull { runCatching { fromEntity(it) }.getOrNull() }
 }

@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "b9b787b93673b147d0c7681d57228724",
+    "identityHash": "4c11bdf696594c3bb995ec99f65781c2",
     "entities": [
       {
         "tableName": "events",
@@ -141,12 +141,85 @@
         },
         "indices": [],
         "foreignKeys": []
+      },
+      {
+        "tableName": "peer_sync",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`group_id` TEXT NOT NULL, `peer_device` TEXT NOT NULL, `last_synced_ms` INTEGER NOT NULL, PRIMARY KEY(`group_id`, `peer_device`))",
+        "fields": [
+          {
+            "fieldPath": "groupId",
+            "columnName": "group_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "peerDevice",
+            "columnName": "peer_device",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastSyncedMs",
+            "columnName": "last_synced_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "group_id",
+            "peer_device"
+          ]
+        },
+        "indices": [],
+        "foreignKeys": []
+      },
+      {
+        "tableName": "peer_heads",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`group_id` TEXT NOT NULL, `peer_device` TEXT NOT NULL, `author` TEXT NOT NULL, `seq` INTEGER NOT NULL, PRIMARY KEY(`group_id`, `peer_device`, `author`))",
+        "fields": [
+          {
+            "fieldPath": "groupId",
+            "columnName": "group_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "peerDevice",
+            "columnName": "peer_device",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "author",
+            "columnName": "author",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "seq",
+            "columnName": "seq",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "group_id",
+            "peer_device",
+            "author"
+          ]
+        },
+        "indices": [],
+        "foreignKeys": []
       }
     ],
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b9b787b93673b147d0c7681d57228724')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '4c11bdf696594c3bb995ec99f65781c2')"
     ]
   }
 }

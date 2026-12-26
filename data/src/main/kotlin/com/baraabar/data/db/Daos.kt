@@ -21,8 +21,28 @@ interface EventDao {
     @Query("SELECT * FROM events")
     fun observeAll(): Flow<List<EventEntity>>
 
-    @Query("SELECT * FROM events WHERE group_id = :groupId AND author = :author ORDER BY seq DESC LIMIT 1")
-    suspend fun latestBy(groupId: String, author: String): EventEntity?
+    @Query("SELECT DISTINCT group_id FROM events")
+    suspend fun groupIds(): List<String>
+
+    /** The newest event per author. The unique index makes this an index lookup. */
+    @Query(
+        "SELECT e.author AS author, e.seq AS seq, e.event_id AS eventId FROM events e " +
+            "INNER JOIN (SELECT author, MAX(seq) AS max_seq FROM events WHERE group_id = :groupId GROUP BY author) m " +
+            "ON e.author = m.author AND e.seq = m.max_seq WHERE e.group_id = :groupId",
+    )
+    suspend fun heads(groupId: String): List<HeadRow>
+
+    @Query("SELECT event_id FROM events WHERE group_id = :groupId AND author = :author AND seq = :seq")
+    suspend fun eventIdAt(groupId: String, author: String, seq: Long): String?
+
+    @Query(
+        "SELECT * FROM events WHERE group_id = :groupId AND author = :author AND seq > :afterSeq " +
+            "ORDER BY seq LIMIT :limit",
+    )
+    suspend fun eventsAfter(groupId: String, author: String, afterSeq: Long, limit: Int): List<EventEntity>
+
+    @Query("SELECT MAX(seq) FROM events WHERE group_id = :groupId AND author = :author")
+    fun observeHeadSeq(groupId: String, author: String): Flow<Long?>
 
     @Query(
         "SELECT hlc_wall_ms AS wallMs, hlc_counter AS counter FROM events " +
@@ -50,4 +70,22 @@ interface LocalDao {
 
     @Query("SELECT * FROM local_membership")
     fun observeMemberships(): Flow<List<LocalMembershipEntity>>
+}
+
+@Dao
+interface SyncStatusDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPeer(peer: PeerSyncEntity)
+
+    @Query("DELETE FROM peer_heads WHERE group_id = :groupId AND peer_device = :peer")
+    suspend fun clearPeerHeads(groupId: String, peer: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPeerHeads(heads: List<PeerHeadEntity>)
+
+    @Query("SELECT * FROM peer_sync WHERE group_id = :groupId")
+    fun observePeers(groupId: String): Flow<List<PeerSyncEntity>>
+
+    @Query("SELECT * FROM peer_heads WHERE group_id = :groupId AND author = :author")
+    fun observePeerHeadsFor(groupId: String, author: String): Flow<List<PeerHeadEntity>>
 }

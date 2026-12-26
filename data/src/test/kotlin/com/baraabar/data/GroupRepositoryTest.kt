@@ -3,7 +3,6 @@ package com.baraabar.data
 import android.database.sqlite.SQLiteConstraintException
 import app.cash.turbine.test
 import com.baraabar.data.db.EventEntity
-import com.baraabar.data.db.StoredEvents
 import com.baraabar.data.repository.CommandError
 import com.baraabar.data.repository.CommandResult
 import com.baraabar.domain.balance.Debt
@@ -162,7 +161,7 @@ class GroupRepositoryTest {
         repeat(5) { repo.addExpense(g, dinner(100L + it, alice, members.toSet())).value() }
 
         val rows = data.db.events().forGroup(g.hex).sortedBy { it.seq }
-        val events = StoredEvents.decode(rows).events.sortedBy { it.seq }
+        val events = data.events(g)
         assertEquals((1L..8L).toList(), events.map { it.seq })
         assertNull(events.first().body.prev)
         events.zipWithNext { a, b ->
@@ -250,7 +249,7 @@ class GroupRepositoryTest {
 
         // The restarted clock continues after the stored events, not from its own wall time.
         second.repo.renameGroup(g, "Goa 2026").value()
-        val events = StoredEvents.decode(second.db.events().forGroup(g.hex)).events.sortedBy { it.seq }
+        val events = second.events(g)
         assertTrue(events.last().hlc > events[events.size - 2].hlc)
         assertEquals(3L, events.last().seq)
         second.db.close()
@@ -261,7 +260,7 @@ class GroupRepositoryTest {
     fun `stored bytes are exactly what the codec produced`() = runTest {
         val g = repo.createGroup("Goa trip", "Alice").value()
         val row = data.db.events().forGroup(g.hex).single()
-        val event = StoredEvents.decode(listOf(row)).events.single()
+        val event = data.events(g).single()
         assertTrue(event.payload is EventPayload.GroupCreated)
         assertArrayEquals(row.body, EventCodec.encode(event.body).bytes)
         assertFalse(repo.observeGroup(g).first()!!.state.history.single().change is Change.Rejected)

@@ -26,14 +26,17 @@ import com.baraabar.domain.time.Hlc
  * So two phones that hold the same *set* of events always compute the same
  * state, whatever order the events arrived in.
  *
- * Phase 1 rules. Phase 2 adds conflict detection, and the rule that a delete
- * beats a concurrent edit, on top of the same ordering.
+ * Merge rules:
  *  - The first `GroupCreated` in order is the genesis; any later ones are rejected.
  *  - Members: the creator, plus every valid `MemberAdded`. Expenses are checked
  *    against this final member set (assumption A11), so validity doesn't depend on order.
- *  - Edits: the later event in [EVENT_ORDER] wins (assumption A5); every
- *    version is kept. Editing a deleted expense adds a version, but the expense
- *    stays deleted until it's explicitly restored.
+ *  - **Concurrent edits:** the later event in [EVENT_ORDER], meaning HLC then
+ *    device ID, wins (assumption A5). An edit whose `base` isn't the current
+ *    head was concurrent, so it's recorded as an [EditConflict]. Every version is kept.
+ *  - **Delete wins:** a delete takes effect even if it was concurrent with an
+ *    edit or with another delete. Only a restore naming that exact delete
+ *    undoes it (assumption A22). An edit made while deleted is kept as a
+ *    version and flagged `whileDeleted`.
  *  - Invalid events are kept and shown in history as [Change.Rejected]; they
  *    never affect balances.
  */
@@ -152,16 +155,17 @@ object GroupProjector {
         var head: EventId,
         val versions: MutableList<ExpenseVersion>,
     ) {
-        var deleteEventId: EventId? = null
+        val activeDeletes = mutableListOf<EventId>()
+        val conflicts = mutableListOf<EditConflict>()
 
         fun toRecord() = ExpenseRecord(
             id = id,
             current = current,
             owed = owed,
-            isDeleted = deleteEventId != null,
             headEventId = head,
-            deleteEventId = deleteEventId,
+            activeDeleteEventIds = activeDeletes.toList(),
             versions = versions.toList(),
+            conflicts = conflicts.toList(),
         )
     }
 
@@ -196,30 +200,51 @@ object GroupProjector {
             record(event, Change.ExpenseAdded(p.expenseId, p.details))
         }
 
+        /**
+         * An edit names the version it replaced ([EventPayload.ExpenseEdited.base]).
+         * If that isn't the current head, someone else edited concurrently. This
+         * edit comes later in the total order, so it wins; the head it displaces
+         * is recorded as the losing side of a conflict.
+         */
         fun editExpense(event: Event, p: EventPayload.ExpenseEdited) {
             val expense = expenses[p.expenseId] ?: return reject(event, RejectionReason.UNKNOWN_EXPENSE)
             val valid = ExpenseValidator.validate(p.expenseId, p.details, members) as? ExpenseValidation.Valid
                 ?: return reject(event, RejectionReason.INVALID_EXPENSE)
             val before = expense.current
+            val displaced = expense.head.takeIf { it != p.base }
+            if (displaced != null) expense.conflicts += EditConflict(winner = event.id, loser = displaced)
             expense.current = p.details
             expense.owed = valid.owed
             expense.head = event.id
             expense.versions += ExpenseVersion(event.id, event.author, event.hlc, p.details)
-            record(event, Change.ExpenseEdited(p.expenseId, before, p.details))
+            record(
+                event,
+                Change.ExpenseEdited(
+                    expenseId = p.expenseId,
+                    before = before,
+                    after = p.details,
+                    replacedConcurrentEdit = displaced,
+                    whileDeleted = expense.activeDeletes.isNotEmpty(),
+                ),
+            )
         }
 
+        /**
+         * A delete always takes effect, even when another phone deleted the
+         * expense concurrently. The expense then has two active deletes, and
+         * stays deleted until each is restored (delete wins, assumption A22).
+         */
         fun deleteExpense(event: Event, p: EventPayload.ExpenseDeleted) {
             val expense = expenses[p.expenseId] ?: return reject(event, RejectionReason.UNKNOWN_EXPENSE)
-            if (expense.deleteEventId != null) return reject(event, RejectionReason.ALREADY_DELETED)
-            expense.deleteEventId = event.id
-            record(event, Change.ExpenseDeleted(p.expenseId, expense.current))
+            expense.activeDeletes += event.id
+            record(event, Change.ExpenseDeleted(p.expenseId, expense.current, concurrentEdit = p.base != expense.head))
         }
 
+        /** A restore undoes exactly the delete it names; any other active delete still wins. */
         fun restoreExpense(event: Event, p: EventPayload.ExpenseRestored) {
             val expense = expenses[p.expenseId] ?: return reject(event, RejectionReason.UNKNOWN_EXPENSE)
-            val activeDelete = expense.deleteEventId ?: return reject(event, RejectionReason.NOT_DELETED)
-            if (p.base != activeDelete) return reject(event, RejectionReason.STALE_BASE)
-            expense.deleteEventId = null
+            if (expense.activeDeletes.isEmpty()) return reject(event, RejectionReason.NOT_DELETED)
+            if (!expense.activeDeletes.remove(p.base)) return reject(event, RejectionReason.STALE_BASE)
             record(event, Change.ExpenseRestored(p.expenseId, expense.current))
         }
 
@@ -241,8 +266,8 @@ object GroupProjector {
 
         fun deleteSettlement(event: Event, p: EventPayload.SettlementDeleted) {
             val s = settlements[p.settlementId] ?: return reject(event, RejectionReason.UNKNOWN_SETTLEMENT)
-            if (s.isDeleted) return reject(event, RejectionReason.ALREADY_DELETED)
             if (p.base != s.recordEventId) return reject(event, RejectionReason.STALE_BASE)
+            // Two phones deleting the same settlement concurrently is normal, not an error.
             settlements[p.settlementId] = s.copy(isDeleted = true)
             record(event, Change.SettlementDeleted(p.settlementId, s.settlement))
         }

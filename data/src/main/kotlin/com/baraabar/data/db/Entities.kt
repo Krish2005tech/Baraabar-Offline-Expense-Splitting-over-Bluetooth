@@ -62,5 +62,32 @@ class LocalMembershipEntity(
     val memberId: String,
 )
 
+/** When we last completed a sync of a group with a peer device. Local only, never synced. */
+@Entity(tableName = "peer_sync", primaryKeys = ["group_id", "peer_device"])
+class PeerSyncEntity(
+    @ColumnInfo(name = "group_id")
+    val groupId: String,
+    @ColumnInfo(name = "peer_device")
+    val peerDevice: String,
+    @ColumnInfo(name = "last_synced_ms")
+    val lastSyncedMs: Long,
+)
+
+/** What that peer held per author at the end of the sync: the basis of "not yet shared". */
+@Entity(tableName = "peer_heads", primaryKeys = ["group_id", "peer_device", "author"])
+class PeerHeadEntity(
+    @ColumnInfo(name = "group_id")
+    val groupId: String,
+    @ColumnInfo(name = "peer_device")
+    val peerDevice: String,
+    @ColumnInfo(name = "author")
+    val author: String,
+    @ColumnInfo(name = "seq")
+    val seq: Long,
+)
+
 /** Result row for [EventDao.maxHlc]. */
 data class HlcRow(val wallMs: Long, val counter: Int)
+
+/** Result row for [EventDao.heads]. */
+data class HeadRow(val author: String, val seq: Long, val eventId: String)

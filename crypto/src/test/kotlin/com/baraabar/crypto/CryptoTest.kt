@@ -67,7 +67,7 @@ class PrimitivesTest {
         assertNull(Aead.open(key, nonce, sealed, "aaD".toByteArray()))
         assertNull(Aead.open(key.copyOf().also { it[0] = 9 }, nonce, sealed, "aad".toByteArray()))
         assertNull(Aead.open(key, nonce, sealed.copyOf().also { it[0] = (it[0] + 1).toByte() }, "aad".toByteArray()))
-        assertNull(Aead.open(key, nonce, ByteArray(3)))
+        for (size in 0..Aead.TAG_BYTES) assertNull(Aead.open(key, nonce, ByteArray(size)), "$size bytes")
     }
 
     @Test

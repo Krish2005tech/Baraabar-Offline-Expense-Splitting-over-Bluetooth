@@ -159,14 +159,18 @@ object Aead {
         cipher(Cipher.ENCRYPT_MODE, key, nonce, aad).doFinal(plaintext)
 
     /** The plaintext, or null if the key, nonce, AAD or ciphertext don't match. */
-    fun open(key: ByteArray, nonce: ByteArray, ciphertext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray? = try {
-        cipher(Cipher.DECRYPT_MODE, key, nonce, aad).doFinal(ciphertext)
-    } catch (e: AEADBadTagException) {
-        null
-    } catch (e: IllegalArgumentException) {
-        null
-    } catch (e: java.security.GeneralSecurityException) {
-        null
+    fun open(key: ByteArray, nonce: ByteArray, ciphertext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray? {
+        // Too short to hold a tag. JDK 17 throws an unchecked ProviderException for this, not AEADBadTagException.
+        if (ciphertext.size < TAG_BYTES) return null
+        return try {
+            cipher(Cipher.DECRYPT_MODE, key, nonce, aad).doFinal(ciphertext)
+        } catch (e: AEADBadTagException) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
+        } catch (e: java.security.GeneralSecurityException) {
+            null
+        }
     }
 
     /** Nonce for message number [counter] of one direction: 4 zero bytes ‖ 64-bit big-endian counter. */
